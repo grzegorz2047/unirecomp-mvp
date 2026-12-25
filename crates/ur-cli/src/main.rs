@@ -74,10 +74,10 @@ USAGE:
   unirecomp doctor [--json]
   unirecomp inspect <path> [--json]
   unirecomp lift <path> [--max-insns N] [--format text|json]
-  unirecomp run <path> [--jit] [--max-steps N] [--max-frames N] [--out-fb out.bmp] [--report report.json] [--trace N] [--strict] [--abi linux|orbis]
-  unirecomp recompile <path> --out-dir <DIR> [--build] [--verify] [--trace-guided] [--trace-steps N] [--backend auto|c11|jit] [--cc <COMPILER>] [--max-insns N] [--max-steps N] [--max-frames N] [--abi linux|orbis] [--json]
-  unirecomp diagnose --all --out-dir <DIR> [--with-aot] [--trace-steps N] [--cc <COMPILER>] [--max-insns N] [--max-steps N] [--max-frames N] [--json]
-  unirecomp diagnose <path> [--out-dir <DIR>] [--with-aot] [--trace-steps N] [--cc <COMPILER>] [--max-insns N] [--max-steps N] [--max-frames N] [--abi linux|orbis] [--json]
+  unirecomp run <path> [--jit] [--max-steps N] [--max-frames N] [--out-fb out.bmp] [--report report.json] [--trace N] [--strict] [--enable-test-traps] [--abi linux|orbis]
+  unirecomp recompile <path> --out-dir <DIR> [--build] [--verify] [--trace-guided] [--trace-steps N] [--backend auto|c11|jit] [--cc <COMPILER>] [--max-insns N] [--max-steps N] [--max-frames N] [--enable-test-traps] [--abi linux|orbis] [--json]
+  unirecomp diagnose --all --out-dir <DIR> [--with-aot] [--trace-steps N] [--cc <COMPILER>] [--max-insns N] [--max-steps N] [--max-frames N] [--enable-test-traps] [--json]
+  unirecomp diagnose <path> [--out-dir <DIR>] [--with-aot] [--trace-steps N] [--cc <COMPILER>] [--max-insns N] [--max-steps N] [--max-frames N] [--enable-test-traps] [--abi linux|orbis] [--json]
   unirecomp review <path> [alias for diagnose; also supports --out-bundle, --out-prompt, --endpoint, --model, --api-key, --out-review]
   unirecomp selftest [--out-dir DIR] [--json]
   unirecomp extract-fixtures <DIR>
@@ -231,6 +231,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         cfg.abi_override = Some(v.to_string());
     }
     cfg.strict = args.iter().any(|a| a == "--strict");
+    cfg.enable_test_trap_mmio = args.iter().any(|a| a == "--enable-test-traps");
     let use_jit = args.iter().any(|a| a == "--jit");
 
     let target = load_target(Path::new(path)).map_err(|e| e.to_string())?;
@@ -333,6 +334,7 @@ fn cmd_recompile(args: &[String]) -> Result<(), String> {
         run_cfg.max_frames = v.parse().map_err(|e| format!("invalid --max-frames: {e}"))?;
     }
     run_cfg.abi_override = abi_override.clone();
+    run_cfg.enable_test_trap_mmio = args.iter().any(|a| a == "--enable-test-traps");
     let eff_trace_steps = user_trace_steps.unwrap_or(run_cfg.max_steps);
 
     let target = load_target(Path::new(path)).map_err(|e| e.to_string())?;
@@ -481,6 +483,7 @@ fn cmd_diagnose(args: &[String]) -> Result<(), String> {
     if let Some(v) = parse_flag_value(args, "--abi") {
         run_cfg.abi_override = Some(v.to_string());
     }
+    run_cfg.enable_test_trap_mmio = args.iter().any(|a| a == "--enable-test-traps");
 
     let opts = DiagnoseOpts {
         ir_max_insns: user_max_insns.unwrap_or(200),
@@ -538,7 +541,20 @@ fn cmd_diagnose(args: &[String]) -> Result<(), String> {
 
         for (id, label, target) in &fixtures {
             let sub_dir = out_dir.join(id);
-            let res = diagnose_one_target(target, label, Some(&sub_dir), &opts)?;
+            let mut target_run_cfg = opts.run_cfg.clone();
+            if *id == "demo_trap" {
+                target_run_cfg.enable_test_trap_mmio = true;
+            }
+            let target_opts = DiagnoseOpts {
+                ir_max_insns: opts.ir_max_insns,
+                aot_max_insns: opts.aot_max_insns,
+                with_aot: opts.with_aot,
+                trace_steps: opts.trace_steps,
+                cc: opts.cc.clone(),
+                run_cfg: target_run_cfg,
+                as_json: opts.as_json,
+            };
+            let res = diagnose_one_target(target, label, Some(&sub_dir), &target_opts)?;
             if res.bundle.overall_status == CheckStatus::Fail {
                 any_fail = true;
             }
@@ -857,13 +873,17 @@ fn cmd_selftest(args: &[String]) -> Result<(), String> {
         ),
     ));
 
-    // 2. GBA Trap demo
+    // 2. GBA Trap demo (synthetic test-only registers & SWI)
     let trap_gba = load_demo_trap_gba().map_err(|e| e.to_string())?;
-    let (rep2, fb2) = run_target(&trap_gba, &RunConfig::default())?;
-    let has_joycnt = rep2.traps.iter().any(|t| t.address_or_id == 0x0400_0140);
-    let has_joyrecv = rep2.traps.iter().any(|t| t.address_or_id == 0x0400_0150);
-    let has_swi = rep2.traps.iter().any(|t| t.address_or_id == 0x25);
-    let ok2 = has_joycnt && has_joyrecv && has_swi;
+    let trap_cfg = RunConfig {
+        enable_test_trap_mmio: true,
+        ..RunConfig::default()
+    };
+    let (rep2, fb2) = run_target(&trap_gba, &trap_cfg)?;
+    let has_t0 = rep2.traps.iter().any(|t| t.address_or_id == 0x0400_03F0);
+    let has_t1 = rep2.traps.iter().any(|t| t.address_or_id == 0x0400_03F4);
+    let has_swi = rep2.traps.iter().any(|t| t.address_or_id == 0xFE);
+    let ok2 = has_t0 && has_t1 && has_swi;
     if let (Some(ref d), Some(ref img)) = (&out_dir, &fb2) {
         img.write_bmp(&d.join("demo_trap.bmp")).map_err(|e| e.to_string())?;
     }
@@ -871,7 +891,7 @@ fn cmd_selftest(args: &[String]) -> Result<(), String> {
     checks.push(check_entry(
         "demo_trap.gba",
         ok2,
-        format!("traps={} joycnt={has_joycnt} joy_recv={has_joyrecv} swi_25={has_swi}", rep2.traps.len()),
+        format!("traps={} test_trap_0={has_t0} test_trap_1={has_t1} swi_fe={has_swi}", rep2.traps.len()),
     ));
 
     // 3. Unencrypted PKG (Orbis-ABI x86-64 eboot.bin)

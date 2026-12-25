@@ -1,6 +1,76 @@
 //! Structured shim trap records with platform symbol hints and generated Rust stub skeletons.
 
+use crate::platform::gba_mmio::{lookup_gba_mmio, MmioStatus};
 use ur_core::json::JsonValue;
+
+pub type GapStatus = MmioStatus;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GapImpact {
+    LoopBlocker = 0,
+    High = 1,
+    Medium = 2,
+    Low = 3,
+}
+
+impl GapImpact {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            GapImpact::LoopBlocker => "loop_blocker",
+            GapImpact::High => "high",
+            GapImpact::Medium => "medium",
+            GapImpact::Low => "low",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HardwareGap {
+    pub status: MmioStatus,
+    pub category: String,
+    pub address_or_id: u64,
+    pub name: String,
+    pub detail: String,
+    pub count: u64,
+    pub first_guest_pc: u64,
+    pub last_guest_pc: u64,
+    pub last_value: Option<u64>,
+    pub impact: GapImpact,
+}
+
+impl HardwareGap {
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.status,
+            MmioStatus::Missing | MmioStatus::Partial | MmioStatus::Stub
+        )
+    }
+
+    pub fn status_rank(&self) -> u8 {
+        self.status.rank()
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("impact", JsonValue::String(self.impact.as_str().to_string())),
+            ("status", JsonValue::String(self.status.as_str().to_string())),
+            ("category", JsonValue::String(self.category.clone())),
+            ("address_or_id", JsonValue::String(format!("0x{:x}", self.address_or_id))),
+            ("address_or_id_dec", JsonValue::Number(self.address_or_id as f64)),
+            ("name", JsonValue::String(self.name.clone())),
+            ("detail", JsonValue::String(self.detail.clone())),
+            ("count", JsonValue::Number(self.count as f64)),
+            ("first_guest_pc", JsonValue::String(format!("0x{:x}", self.first_guest_pc))),
+            ("last_guest_pc", JsonValue::String(format!("0x{:x}", self.last_guest_pc))),
+            (
+                "last_value",
+                self.last_value
+                    .map(|v| JsonValue::String(format!("0x{v:x}")))
+                    .unwrap_or(JsonValue::Null),
+            ),
+        ])
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrapKind {
@@ -79,42 +149,12 @@ impl PlatformEvent {
 }
 
 pub fn gba_mmio_hint(addr: u64) -> &'static str {
-    match addr {
-        0x0400_0000 => "DISPCNT (LCD Control)",
-        0x0400_0004 => "DISPSTAT (General LCD Status)",
-        0x0400_0006 => "VCOUNT (Vertical Counter)",
-        0x0400_0008..=0x0400_000F => "BGxCNT (Background Control)",
-        0x0400_0010..=0x0400_001F => "BGxHOFS/VOFS (Background Scroll)",
-        0x0400_0020..=0x0400_003F => "BG2/BG3 Affine Parameters",
-        0x0400_0040..=0x0400_004B => "WIN0/WIN1/WININ/WINOUT (Windowing)",
-        0x0400_004C..=0x0400_004D => "MOSAIC (Mosaic Size)",
-        0x0400_0050..=0x0400_0055 => "BLDCNT/BLDALPHA/BLDY (Color Blending)",
-        0x0400_0060..=0x0400_007F => "PSG Sound Channel 1-4",
-        0x0400_0080 => "SOUNDCNT_L (Sound Control L/R)",
-        0x0400_0082 => "SOUNDCNT_H (Direct Sound Control)",
-        0x0400_0084 => "SOUNDCNT_X (Master Sound Control)",
-        0x0400_0088..=0x0400_0089 => "SOUNDBIAS (Sound PWM Control)",
-        0x0400_0090..=0x0400_009F => "WAVE_RAM (Channel 3 Wave Pattern RAM)",
-        0x0400_00A0..=0x0400_00A3 => "FIFO_A (Direct Sound A FIFO)",
-        0x0400_00A4..=0x0400_00A7 => "FIFO_B (Direct Sound B FIFO)",
-        0x0400_00B0..=0x0400_00DF => "DMA0-DMA3 Registers",
-        0x0400_0100..=0x0400_010F => "TM0-TM3 Timer Registers",
-        0x0400_0120..=0x0400_012F => "SIO (Serial Communication)",
-        0x0400_0130 => "KEYINPUT (Button Status)",
-        0x0400_0132 => "KEYCNT (Keypad Interrupt Control)",
-        0x0400_0134..=0x0400_0135 => "RCNT (SIO Mode Select / General Purpose)",
-        0x0400_0140..=0x0400_0141 => "JOYCNT (Joy Bus Control)",
-        0x0400_0150..=0x0400_0153 => "JOY_RECV (Joy Bus Receive)",
-        0x0400_0154..=0x0400_0157 => "JOY_TRANS (Joy Bus Transmit)",
-        0x0400_0158..=0x0400_0159 => "JOYSTAT (Joy Bus Status)",
-        0x0400_0200 => "IE (Interrupt Enable)",
-        0x0400_0202 => "IF (Interrupt Request Flags)",
-        0x0400_0204 => "WAITCNT (Game Pak Waitstate Control)",
-        0x0400_0208 => "IME (Interrupt Master Enable)",
-        0x0400_0300 => "POSTFLG (Post Boot Flag)",
-        0x0400_0301 => "HALTCNT (Power Down Control)",
-        _ => "Unknown GBA MMIO Register (consult GBATEK)",
+    if (0x0400_0000..0x0400_0400).contains(&addr) {
+        if let Some(spec) = lookup_gba_mmio(addr - 0x0400_0000) {
+            return spec.name;
+        }
     }
+    "Unknown GBA MMIO Register (consult GBATEK)"
 }
 
 pub fn gba_swi_hint(id: u32) -> &'static str {

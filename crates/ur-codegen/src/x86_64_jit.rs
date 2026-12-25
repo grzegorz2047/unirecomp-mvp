@@ -1224,7 +1224,7 @@ mod imp {
         rom: Vec<u8>,
         cfg: &RunConfig,
     ) -> Result<(RunReport, Option<Framebuffer>), String> {
-        let mut gba = GbaPlatform::new(rom);
+        let mut gba = GbaPlatform::new_with_test_traps(rom, cfg.enable_test_trap_mmio);
         let mut cpu = JitCpu::new(Arch::Arm7Tdmi, ROM_BASE, cfg.max_steps);
         cpu.gpr[13] = 0x0300_7F00;
         let mut cache: BTreeMap<(u64, bool), CompiledBlock> = BTreeMap::new();
@@ -1279,6 +1279,7 @@ mod imp {
         let exit_code = if cpu.has_exit_code != 0 { Some(cpu.exit_code) } else { None };
         let halt_reason = format_jit_halt_reason(&cpu, cfg);
         let st = cpu.to_cpu_state();
+        let gaps = gba.finalize_gaps(&[]);
         Ok((
             RunReport {
                 target_kind: target.kind.as_str().to_string(),
@@ -1299,6 +1300,7 @@ mod imp {
                 tail_trace: Vec::new(),
                 hot_blocks: top_hot_blocks(&block_hits, 8),
                 events: gba.events.into_values().collect(),
+                gaps,
                 traps: gba.traps,
             },
             Some(fb),
@@ -1393,6 +1395,7 @@ mod imp {
                 tail_trace: Vec::new(),
                 hot_blocks: top_hot_blocks(&block_hits, 8),
                 events: plat.events.into_values().collect(),
+                gaps: Vec::new(),
                 traps: plat.traps,
             },
             plat.framebuffer,

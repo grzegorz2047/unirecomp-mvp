@@ -649,4 +649,104 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&base_full);
     }
+
+    #[test]
+    fn aot_c11_matches_interpreter_on_unmapped_read_dma_timing3_and_agbprint() {
+        use ur_core::formats::detect::load_bytes;
+        use ur_runtime::{run_target, TrapKind};
+
+        // 1) Write AGBPrint debug channel (0x09FE_2000) -> ignored (no trap)
+        // 2) Read unmapped bus address (0x0100_0000) -> unmapped_memory trap (read.i32)
+        // 3) Enable DMA1 with start timing 3 (0xB600_0001) -> unimplemented_mmio trap (dma_timing_3)
+        // 4) Trigger SWI 0x00 (SoftReset) or loop via SWI 0x05 -> clean halt
+        let mut code: Vec<u32> = Vec::new();
+        let mut lits: Vec<u32> = Vec::new();
+        let mut fixups: Vec<(usize, u32, usize)> = Vec::new();
+        let ldr_lit = |c: &mut Vec<u32>, fix: &mut Vec<(usize, u32, usize)>, lits: &mut Vec<u32>, rd: u32, val: u32| {
+            let li = lits.len();
+            lits.push(val);
+            fix.push((c.len(), rd, li));
+            c.push(0);
+        };
+
+        ldr_lit(&mut code, &mut fixups, &mut lits, 0, 0x09FE_2000);
+        code.push(0xE3A0_1041); // mov r1, #'A'
+        code.push(0xE1C0_10B0); // strh r1, [r0]
+
+        ldr_lit(&mut code, &mut fixups, &mut lits, 0, 0x0100_0000);
+        code.push(0xE590_3000); // ldr r3, [r0]
+
+        ldr_lit(&mut code, &mut fixups, &mut lits, 0, 0x0400_00C4); // DMA1CNT_L / H
+        ldr_lit(&mut code, &mut fixups, &mut lits, 1, 0xB600_0001); // enable | timing 3 | repeat | 1 word
+        code.push(0xE580_1000); // str r1, [r0]
+
+        code.push(0xEF05_0000); // swi 0x05 (VBlankIntrWait)
+        code.push(0xEAFF_FFFD); // b . - 4
+
+        let lit_base = 0x0800_00C0u32 + (code.len() as u32) * 4;
+        for (ci, rd, li) in fixups {
+            let pc_val = 0x0800_00C0u32 + (ci as u32) * 4 + 8;
+            let off = (lit_base + (li as u32) * 4) - pc_val;
+            code[ci] = 0xE59F_0000 | (rd << 12) | off;
+        }
+        code.extend_from_slice(&lits);
+
+        let mut code_bytes = Vec::with_capacity(code.len() * 4);
+        for w in code {
+            code_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let rom = build_gba_test_rom("URGAPPARITY", &code_bytes);
+        let target = load_bytes("mem://gap_parity.gba", "gap_parity.gba", "gba", rom).unwrap();
+        let cfg = RunConfig {
+            max_frames: 1,
+            max_steps: 200,
+            ..RunConfig::default()
+        };
+
+        let (interp, _) = run_target(&target, &cfg).unwrap();
+        assert!(
+            interp.traps.iter().any(|t| t.kind == TrapKind::UnmappedMemory && t.address_or_id == 0x0100_0000),
+            "expected unmapped_memory trap at 0x0100_0000: {:?}",
+            interp.traps
+        );
+        assert!(
+            interp.traps.iter().any(|t| t.kind == TrapKind::UnimplementedMmio && t.address_or_id == 0x0400_00C6),
+            "expected DMA1CNT_H timing 3 trap at 0x0400_00C6: {:?}",
+            interp.traps
+        );
+        assert!(
+            !interp.traps.iter().any(|t| t.address_or_id == 0x09FE_2000),
+            "AGBPrint write must not emit a ShimTrap: {:?}",
+            interp.traps
+        );
+
+        let base = std::env::temp_dir().join("ur_codegen_gap_parity_test");
+        let _ = fs::remove_dir_all(&base);
+        let opts = RecompileOptions {
+            out_dir: base.clone(),
+            max_insns: 2000,
+            build: true,
+            backend: RecompileBackend::C11,
+            trace_guided: false,
+            ..RecompileOptions::default()
+        };
+        let res = recompile_target(&target, &opts).expect("recompile failed");
+        let header_txt = fs::read_to_string(&res.header_path).expect("read ur_aot_rt.h");
+        assert!(header_txt.contains("UR_GBA_MMIO_TABLE"));
+        assert!(!header_txt.contains("@@UR_GBA_MMIO_TABLE@@"));
+
+        let bin = res.binary_path.expect("native binary built");
+        let diff = verify_aot_against_interpreter(&target, &bin, &cfg).expect("verify failed");
+        assert!(
+            diff.passed
+                && diff.steps_match
+                && diff.halt_reason_match
+                && diff.final_regs_match
+                && diff.ram_sha_match
+                && diff.traps_match,
+            "gap parity mismatch: {:?}",
+            diff.mismatches
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
 }

@@ -7,7 +7,8 @@ pub use engine::{
     lift_target_cfg, run_target, run_target_with_trace, FramebufferSummary, RunConfig, RunReport,
     TraceEntry,
 };
-pub use trap::{PlatformEvent, ShimTrap, TrapKind};
+pub use platform::gba_mmio::{MmioStatus, TEST_TRAP_MMIO_0, TEST_TRAP_MMIO_1, TEST_TRAP_SWI};
+pub use trap::{GapImpact, HardwareGap, PlatformEvent, ShimTrap, TrapKind};
 
 #[cfg(test)]
 mod tests {
@@ -24,12 +25,17 @@ mod tests {
         assert!(fb.non_black_pixel_count() > 30_000);
         assert!(fb.unique_color_count() > 50);
 
-        // 2. GBA Trap demo
+        // 2. GBA Trap demo (synthetic test-only registers & SWI)
         let trap_gba = load_demo_trap_gba().unwrap();
-        let (trap_rep, _) = run_target(&trap_gba, &RunConfig::default()).unwrap();
-        assert!(trap_rep.traps.iter().any(|t| t.address_or_id == 0x0400_0140));
-        assert!(trap_rep.traps.iter().any(|t| t.address_or_id == 0x0400_0150));
-        assert!(trap_rep.traps.iter().any(|t| t.address_or_id == 0x25));
+        let trap_cfg = RunConfig {
+            enable_test_trap_mmio: true,
+            ..RunConfig::default()
+        };
+        let (trap_rep, _) = run_target(&trap_gba, &trap_cfg).unwrap();
+        assert_eq!(trap_rep.traps.len(), 3, "expected 3 traps without duplicate W32 high-halfword: {:?}", trap_rep.traps);
+        assert!(trap_rep.traps.iter().any(|t| t.address_or_id == TEST_TRAP_MMIO_0));
+        assert!(trap_rep.traps.iter().any(|t| t.address_or_id == TEST_TRAP_MMIO_1));
+        assert!(trap_rep.traps.iter().any(|t| t.address_or_id == TEST_TRAP_SWI as u64));
 
         // 3. Unencrypted PKG (Orbis-ABI eboot.bin)
         let pkg = load_demo_homebrew_pkg().unwrap();
@@ -269,5 +275,96 @@ mod tests {
         let faded_fb = gba.render_framebuffer();
         assert_eq!(faded_fb.non_black_pixel_count(), 0);
         assert!(gba.traps.is_empty(), "unexpected traps: {:?}", gba.traps);
+    }
+
+    #[test]
+    fn unmapped_read_mini_rom_is_reported() {
+        use ur_core::formats::detect::load_bytes;
+
+        let mut rom = vec![0u8; 4096];
+        rom[0..4].copy_from_slice(&0xEA00_002Eu32.to_le_bytes()); // b 0x0800_00C0
+        rom[0xA0..0xAA].copy_from_slice(b"URUNMAPPED");
+        rom[0xAC..0xB0].copy_from_slice(b"URT2");
+        rom[0xB0..0xB2].copy_from_slice(b"UR");
+        rom[0xB2] = 0x96;
+        let mut chk: u8 = 0;
+        for &b in &rom[0xA0..0xBD] {
+            chk = chk.wrapping_sub(b);
+        }
+        rom[0xBD] = chk.wrapping_sub(0x19);
+        // mov r0, #0x10000000 (0x01 ROR 4); ldr r3, [r0]; swi 0x00
+        for (i, w) in [0xE3A0_0201u32, 0xE590_3000, 0xEF00_0000]
+            .iter()
+            .enumerate()
+        {
+            let off = 0xC0 + i * 4;
+            rom[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let target = load_bytes("mem://unmapped.gba", "unmapped.gba", "gba", rom).unwrap();
+        let (rep, _) = run_target(&target, &RunConfig { max_steps: 20, ..RunConfig::default() }).unwrap();
+        assert!(
+            rep.traps.iter().any(|t| t.kind == TrapKind::UnmappedMemory && t.address_or_id == 0x1000_0000 && t.access == "read.i32"),
+            "expected unmapped_memory trap at 0x1000_0000: {:?}",
+            rep.traps
+        );
+        assert!(
+            rep.gaps.iter().any(|g| g.status == MmioStatus::Missing && g.category == "memory" && g.address_or_id == 0x1000_0000),
+            "expected missing memory gap at 0x1000_0000: {:?}",
+            rep.gaps
+        );
+    }
+
+    #[test]
+    fn game_like_gaps_report_audio_stub_dma3_missing_ppu_stubs_agbprint_ignored_and_test_trap_opt_in() {
+        use crate::platform::gba::GbaPlatform;
+        use ur_ir::Width;
+
+        // Default runtime does NOT treat synthetic test-trap registers as named test traps.
+        let mut gba = GbaPlatform::new(vec![0u8; 256]);
+        gba.write_mem(0x0800_0100, TEST_TRAP_MMIO_0, Width::W16, 1);
+        assert!(
+            !gba.traps.iter().any(|t| t.symbol_hint.contains("UR_TEST_TRAP_0")),
+            "test-trap hint must stay off by default"
+        );
+        assert!(
+            gba.traps.iter().any(|t| t.address_or_id == TEST_TRAP_MMIO_0 && t.symbol_hint.contains("Unknown")),
+            "unlisted test-trap address should report Unknown when disabled"
+        );
+
+        let mut gba = GbaPlatform::new_with_test_traps(vec![0u8; 256], true);
+        // Test-trap opt-in works
+        gba.write_mem(0x0800_0104, TEST_TRAP_MMIO_0, Width::W16, 0x40);
+        assert!(gba.traps.iter().any(|t| t.symbol_hint.contains("UR_TEST_TRAP_0")));
+
+        // Audio writes are stubbed (no trap, recorded as Stub gap)
+        gba.write_mem(0x0800_0110, 0x0400_0084, Width::W16, 0x008F);
+        gba.write_mem(0x0800_0114, 0x0400_00A0, Width::W32, 0x1122_3344);
+        // PPU window / mosaic / alpha blend are Stub; DISPCNT WIN0 bit is Partial
+        gba.write_mem(0x0800_0118, 0x0400_0040, Width::W16, 0x1020);
+        gba.write_mem(0x0800_011C, 0x0400_004C, Width::W16, 0x0022);
+        gba.write_mem(0x0800_0120, 0x0400_0052, Width::W16, 0x0808);
+        gba.write_mem(0x0800_0124, 0x0400_0000, Width::W16, 0x2403);
+        // DMA1 timing 3 (Sound FIFO) is Missing trap + gap
+        gba.write_mem(0x0800_0130, 0x0400_00C4, Width::W32, 0xB600_0001);
+        // AGBPrint debug writes are Ignored (no trap!)
+        gba.write_mem(0x0800_0140, 0x09FE_2000, Width::W16, 0x0041);
+        gba.write_mem(0x0800_0144, 0x09FF_F780, Width::W16, 0x0001);
+        // Unmapped read is Missing trap + gap
+        let _ = gba.read_mem(0x0800_0150, 0x0100_0000, Width::W32);
+
+        let gaps = gba.finalize_gaps(&[]);
+        assert!(gaps.iter().any(|g| g.status == MmioStatus::Stub && g.address_or_id == 0x0400_0084));
+        assert!(gaps.iter().any(|g| g.status == MmioStatus::Stub && g.address_or_id == 0x0400_00A0));
+        assert!(gaps.iter().any(|g| g.status == MmioStatus::Stub && g.address_or_id == 0x0400_0040));
+        assert!(gaps.iter().any(|g| g.status == MmioStatus::Stub && g.address_or_id == 0x0400_004C));
+        assert!(gaps.iter().any(|g| g.status == MmioStatus::Stub && g.address_or_id == 0x0400_0052));
+        assert!(gaps.iter().any(|g| g.status == MmioStatus::Partial && g.address_or_id == 0x0400_0000));
+        assert!(gaps.iter().any(|g| g.status == MmioStatus::Missing && g.category == "dma" && g.address_or_id == 0x0400_00C6));
+        assert!(gaps.iter().any(|g| g.status == MmioStatus::Ignored && g.category == "debug_io" && g.address_or_id == 0x09FE_2000));
+        assert!(gaps.iter().any(|g| g.status == MmioStatus::Ignored && g.category == "debug_io" && g.address_or_id == 0x09FF_F780));
+        assert!(gaps.iter().any(|g| g.status == MmioStatus::Missing && g.category == "memory" && g.address_or_id == 0x0100_0000));
+        assert!(gba.traps.iter().any(|t| t.access == "dma_timing_3" && t.address_or_id == 0x0400_00C6));
+        assert!(gba.traps.iter().any(|t| t.kind == TrapKind::UnmappedMemory && t.address_or_id == 0x0100_0000));
+        assert!(!gba.traps.iter().any(|t| t.address_or_id == 0x09FE_2000 || t.address_or_id == 0x09FF_F780));
     }
 }

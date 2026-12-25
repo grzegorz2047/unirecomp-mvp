@@ -74,10 +74,14 @@ mod tests {
         assert!(!interp.hot_blocks.is_empty());
         assert!(!interp.tail_trace.is_empty());
 
-        // 2. demo_trap.gba: WARN with traps & exercised shims
+        // 2. demo_trap.gba: WARN with synthetic test-only traps & exercised shims
         let trap = load_demo_trap_gba().unwrap();
-        let (t_interp, t_fb) = run_target(&trap, &RunConfig::default()).unwrap();
-        let (t_jit, _) = run_target_jit(&trap, &RunConfig::default()).unwrap();
+        let trap_cfg = RunConfig {
+            enable_test_trap_mmio: true,
+            ..RunConfig::default()
+        };
+        let (t_interp, t_fb) = run_target(&trap, &trap_cfg).unwrap();
+        let (t_jit, _) = run_target_jit(&trap, &trap_cfg).unwrap();
         let tb = build_diagnostic_bundle(&DiagnosticInput {
             target: &trap,
             ir: None,
@@ -91,7 +95,7 @@ mod tests {
             framebuffer: t_fb.as_ref(),
         });
         assert_eq!(tb.overall_status, CheckStatus::Warn);
-        assert!(tb.prompt_md.contains("JOY_RECV"));
+        assert!(tb.prompt_md.contains("UR_TEST_TRAP_1"));
         assert!(tb.prompt_md.contains("Tail (last"));
 
         // 3. demo_homebrew.pkg: SFO + Orbis syscalls + JIT register parity
@@ -225,5 +229,112 @@ mod tests {
                 jit_chk.detail
             );
         }
+    }
+
+    #[test]
+    fn diagnostic_report_lists_audio_stub_dma_timing3_missing_unmapped_read_and_sorts_loop_blocker_first() {
+        use ur_runtime::{GapImpact, HardwareGap, MmioStatus, TraceEntry};
+
+        let mut code: Vec<u32> = Vec::new();
+        let mut lits: Vec<u32> = Vec::new();
+        let mut fixups: Vec<(usize, u32, usize)> = Vec::new();
+        let ldr_lit = |c: &mut Vec<u32>, fix: &mut Vec<(usize, u32, usize)>, lits: &mut Vec<u32>, rd: u32, val: u32| {
+            let li = lits.len();
+            lits.push(val);
+            fix.push((c.len(), rd, li));
+            c.push(0);
+        };
+
+        // AGBPrint debug write (ignored), Audio SOUNDCNT_X write (stub), DMA1 timing 3 (missing), unmapped read (missing)
+        ldr_lit(&mut code, &mut fixups, &mut lits, 0, 0x09FE_2000);
+        code.push(0xE3A0_1041);
+        code.push(0xE1C0_10B0);
+        ldr_lit(&mut code, &mut fixups, &mut lits, 0, 0x0400_0084);
+        code.push(0xE3A0_108F);
+        code.push(0xE1C0_10B0);
+        ldr_lit(&mut code, &mut fixups, &mut lits, 0, 0x0400_00C4);
+        ldr_lit(&mut code, &mut fixups, &mut lits, 1, 0xB600_0001);
+        code.push(0xE580_1000);
+        ldr_lit(&mut code, &mut fixups, &mut lits, 0, 0x0100_0000);
+        code.push(0xE590_3000);
+        code.push(0xEF00_0000); // swi 0
+
+        let lit_base = 0x0800_00C0u32 + (code.len() as u32) * 4;
+        for (ci, rd, li) in fixups {
+            let pc_val = 0x0800_00C0u32 + (ci as u32) * 4 + 8;
+            let off = (lit_base + (li as u32) * 4) - pc_val;
+            code[ci] = 0xE59F_0000 | (rd << 12) | off;
+        }
+        code.extend_from_slice(&lits);
+
+        let mut rom = vec![0u8; 4096];
+        rom[0..4].copy_from_slice(&0xEA00_002Eu32.to_le_bytes());
+        rom[0xA0..0xAA].copy_from_slice(b"URGAPREPRT");
+        rom[0xAC..0xB0].copy_from_slice(b"URT3");
+        rom[0xB0..0xB2].copy_from_slice(b"UR");
+        rom[0xB2] = 0x96;
+        let mut chk: u8 = 0;
+        for &b in &rom[0xA0..0xBD] {
+            chk = chk.wrapping_sub(b);
+        }
+        rom[0xBD] = chk.wrapping_sub(0x19);
+        for (i, w) in code.iter().enumerate() {
+            let off = 0xC0 + i * 4;
+            rom[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let target = load_bytes("mem://gap_report.gba", "gap_report.gba", "gba", rom).unwrap();
+        let (mut interp, fb) = run_target(&target, &RunConfig { max_steps: 200, ..RunConfig::default() }).unwrap();
+        // Mark an explicit loop_blocker gap at the top and verify ordering in REPORT.md
+        interp.tail_trace.push(TraceEntry {
+            step: 99,
+            pc: 0x0800_00D0,
+            disasm: "b loop".into(),
+        });
+        interp.gaps.insert(
+            0,
+            HardwareGap {
+                status: MmioStatus::Missing,
+                category: "mmio".into(),
+                address_or_id: 0x0400_0158,
+                name: "JOYSTAT_BLOCKER".into(),
+                detail: "synthetic loop blocker for sorting test".into(),
+                count: 500,
+                first_guest_pc: 0x0800_00D0,
+                last_guest_pc: 0x0800_00D0,
+                last_value: Some(0),
+                impact: GapImpact::LoopBlocker,
+            },
+        );
+        let bundle = build_diagnostic_bundle(&DiagnosticInput {
+            target: &target,
+            ir: None,
+            interp_report: Some(&interp),
+            interp_error: None,
+            jit_report: None,
+            jit_error: None,
+            aot_result: None,
+            aot_diff: None,
+            aot_error: None,
+            framebuffer: fb.as_ref(),
+        });
+        let interp_chk = bundle.checks.iter().find(|c| c.name == "interpreter_runtime").unwrap();
+        assert_eq!(interp_chk.status, CheckStatus::Warn, "active gaps must prevent PASS");
+        assert!(interp_chk.detail.contains("gaps="));
+
+        let md = &bundle.prompt_md;
+        assert!(md.contains("## 5b. Hardware Gaps"), "missing Section 5b:\n{md}");
+        assert!(md.contains("SOUNDCNT_X") && md.contains("`stub`"));
+        assert!(md.contains("DMA1CNT_H") && md.contains("timing 3") && md.contains("`missing`"));
+        assert!(md.contains("0x1000000") && md.contains("Unmapped GBA bus read"));
+        assert!(md.contains("Ignored / Low-Impact Accesses") && md.contains("AGBPrint"));
+
+        let pos_blocker = md.find("JOYSTAT_BLOCKER").expect("JOYSTAT_BLOCKER present");
+        let pos_audio = md.find("SOUNDCNT_X").expect("SOUNDCNT_X present");
+        assert!(pos_blocker < pos_audio, "loop_blocker must sort before stub/audio gap");
+
+        let hw_arr = bundle.json.get("hardware_gaps").and_then(|v| v.as_array()).unwrap();
+        let ign_arr = bundle.json.get("ignored_accesses").and_then(|v| v.as_array()).unwrap();
+        assert!(hw_arr.len() >= 4);
+        assert!(ign_arr.iter().any(|v| v.get("name").and_then(|x| x.as_str()).unwrap_or("").contains("AGBPrint")));
     }
 }

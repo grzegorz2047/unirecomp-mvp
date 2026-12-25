@@ -209,6 +209,32 @@ pub fn build_diagnostic_bundle(input: &DiagnosticInput<'_>) -> ReviewBundle {
         ),
         ("unsupported_opcodes", unsupported_json),
         (
+            "hardware_gaps",
+            match input.interp_report {
+                Some(r) => JsonValue::Array(
+                    r.gaps
+                        .iter()
+                        .filter(|g| g.is_active())
+                        .map(|g| g.to_json())
+                        .collect(),
+                ),
+                None => JsonValue::Array(Vec::new()),
+            },
+        ),
+        (
+            "ignored_accesses",
+            match input.interp_report {
+                Some(r) => JsonValue::Array(
+                    r.gaps
+                        .iter()
+                        .filter(|g| !g.is_active())
+                        .map(|g| g.to_json())
+                        .collect(),
+                ),
+                None => JsonValue::Array(Vec::new()),
+            },
+        ),
+        (
             "interpreter_report",
             input
                 .interp_report
@@ -543,7 +569,12 @@ fn evaluate_interpreter(
             detail: "interpreter was not run".into(),
         };
     };
-    let status = if r.exit_code == Some(0) && r.traps.is_empty() && r.unimplemented_ops == 0 {
+    let active_gaps = r.gaps.iter().filter(|g| g.is_active()).count();
+    let status = if r.exit_code == Some(0)
+        && r.traps.is_empty()
+        && r.unimplemented_ops == 0
+        && active_gaps == 0
+    {
         CheckStatus::Pass
     } else {
         CheckStatus::Warn
@@ -552,7 +583,7 @@ fn evaluate_interpreter(
         name: "interpreter_runtime".into(),
         status,
         detail: format!(
-            "steps={} frames={} exit={:?} traps={} ({})",
+            "steps={} frames={} exit={:?} traps={} gaps={active_gaps} ({})",
             r.steps_executed,
             r.frames_rendered,
             r.exit_code,
@@ -981,12 +1012,65 @@ fn format_report_markdown(
             }
         }
 
-        // 6. Shim Traps
+        // 5b. Hardware Gaps (active missing/partial/stub + ignored/low-impact)
+        let active_gaps: Vec<_> = r.gaps.iter().filter(|g| g.is_active()).collect();
+        let ignored_gaps: Vec<_> = r.gaps.iter().filter(|g| !g.is_active()).collect();
+        let _ = writeln!(md, "\n## 5b. Hardware Gaps ({})", active_gaps.len());
+        if active_gaps.is_empty() {
+            let _ = writeln!(md, "No active `missing`, `partial`, or `stub` hardware gaps recorded.");
+        } else {
+            let _ = writeln!(md, "\n| Impact | Status | Addr / ID | Name | Calls | First PC | Detail |");
+            let _ = writeln!(md, "| --- | --- | --- | --- | ---: | --- | --- |");
+            for g in &active_gaps {
+                let _ = writeln!(
+                    md,
+                    "| `{}` | `{}` | `0x{:x}` | {} | {} | `0x{:x}` | {} |",
+                    g.impact.as_str(),
+                    g.status.as_str(),
+                    g.address_or_id,
+                    g.name,
+                    g.count,
+                    g.first_guest_pc,
+                    g.detail
+                );
+            }
+        }
+        if !ignored_gaps.is_empty() {
+            let _ = writeln!(
+                md,
+                "\n### Ignored / Low-Impact Accesses ({} — safe to ignore)",
+                ignored_gaps.len()
+            );
+            let _ = writeln!(md, "\n| Status | Addr / ID | Name | Calls | First PC | Reason |");
+            let _ = writeln!(md, "| --- | --- | --- | ---: | --- | --- |");
+            for g in &ignored_gaps {
+                let _ = writeln!(
+                    md,
+                    "| `{}` | `0x{:x}` | {} | {} | `0x{:x}` | {} |",
+                    g.status.as_str(),
+                    g.address_or_id,
+                    g.name,
+                    g.count,
+                    g.first_guest_pc,
+                    g.detail
+                );
+            }
+        }
+
+        // 6. Shim Traps (sorted by impact and frequency matching r.gaps)
         let _ = writeln!(md, "\n## 6. Shim Traps ({})", r.traps.len());
         if r.traps.is_empty() {
             let _ = writeln!(md, "No unimplemented MMIO, syscall, or opcode traps were triggered.");
         } else {
-            for (i, trap) in r.traps.iter().enumerate() {
+            let mut sorted_traps: Vec<_> = r.traps.iter().collect();
+            sorted_traps.sort_by_key(|t| {
+                let matched = r.gaps.iter().find(|g| g.address_or_id == t.address_or_id);
+                match matched {
+                    Some(g) => (g.impact as u8, std::cmp::Reverse(g.count), g.status_rank(), t.address_or_id),
+                    None => (2u8, std::cmp::Reverse(1u64), 4u8, t.address_or_id),
+                }
+            });
+            for (i, trap) in sorted_traps.iter().enumerate() {
                 let _ = writeln!(
                     md,
                     "### Trap #{}: `{}` @ `0x{:x}` -> `0x{:x}` ({})\n- Access: `{}` | Hint: {}\n- Suggested Rust shim:\n```rust\n{}\n```",

@@ -3,7 +3,7 @@
 use crate::cpu::{sign_extend, CpuState};
 use crate::platform::gba::{gba_step_irq_hook, GbaPlatform, ROM_BASE};
 use crate::platform::posix_orbis::{AbiMode, PosixOrbisPlatform, INITIAL_RSP};
-use crate::trap::{PlatformEvent, ShimTrap, TrapKind};
+use crate::trap::{HardwareGap, PlatformEvent, ShimTrap, TrapKind};
 use std::collections::{BTreeMap, VecDeque};
 use ur_core::formats::detect::{LoadedTarget, TargetKind};
 use ur_core::image::Framebuffer;
@@ -18,6 +18,7 @@ pub struct RunConfig {
     pub strict: bool,
     pub trace_limit: usize,
     pub abi_override: Option<String>,
+    pub enable_test_trap_mmio: bool,
 }
 
 impl Default for RunConfig {
@@ -28,6 +29,7 @@ impl Default for RunConfig {
             strict: false,
             trace_limit: 40,
             abi_override: None,
+            enable_test_trap_mmio: false,
         }
     }
 }
@@ -68,6 +70,7 @@ pub struct RunReport {
     pub tail_trace: Vec<TraceEntry>,
     pub hot_blocks: Vec<(u64, u64)>,
     pub events: Vec<PlatformEvent>,
+    pub gaps: Vec<HardwareGap>,
     pub traps: Vec<ShimTrap>,
 }
 
@@ -115,6 +118,7 @@ impl RunReport {
                 .collect(),
         );
         let events_json = JsonValue::Array(self.events.iter().map(|e| e.to_json()).collect());
+        let gaps_json = JsonValue::Array(self.gaps.iter().map(|g| g.to_json()).collect());
         let traps_json = JsonValue::Array(self.traps.iter().map(|t| t.to_json()).collect());
 
         JsonValue::obj(vec![
@@ -141,6 +145,7 @@ impl RunReport {
             ("tail_trace", map_trace(&self.tail_trace)),
             ("hot_blocks", hot_json),
             ("events", events_json),
+            ("hardware_gaps", gaps_json),
             ("traps", traps_json),
         ])
     }
@@ -253,7 +258,7 @@ fn top_hot_blocks(hits: &BTreeMap<u64, u64>, limit: usize) -> Vec<(u64, u64)> {
 }
 
 fn run_gba(target: &LoadedTarget, rom: Vec<u8>, cfg: &RunConfig) -> (RunReport, Option<Framebuffer>, IrProgram) {
-    let mut gba = GbaPlatform::new(rom);
+    let mut gba = GbaPlatform::new_with_test_traps(rom, cfg.enable_test_trap_mmio);
     let mut cpu = CpuState::new(Arch::Arm7Tdmi, ROM_BASE);
     cpu.gpr[13] = 0x0300_7F00; // Standard GBA user stack in IWRAM
 
@@ -319,6 +324,8 @@ fn run_gba(target: &LoadedTarget, rom: Vec<u8>, cfg: &RunConfig) -> (RunReport, 
         entry_addr: ROM_BASE,
         blocks: cache.into_iter().map(|((pc, _), blk)| (pc, blk)).collect(),
     };
+    let tail_vec: Vec<TraceEntry> = tail_trace.into_iter().collect();
+    let gaps = gba.finalize_gaps(&tail_vec);
 
     let report = RunReport {
         target_kind: target.kind.as_str().to_string(),
@@ -336,9 +343,10 @@ fn run_gba(target: &LoadedTarget, rom: Vec<u8>, cfg: &RunConfig) -> (RunReport, 
         ram_sha256: gba.ram_sha256_hex(),
         framebuffer: fb_sum,
         trace,
-        tail_trace: tail_trace.into_iter().collect(),
+        tail_trace: tail_vec,
         hot_blocks: top_hot_blocks(&block_hits, 8),
         events: gba.events.into_values().collect(),
+        gaps,
         traps: gba.traps,
     };
     (report, Some(fb), trace_prog)
@@ -431,6 +439,7 @@ fn run_elf(
         tail_trace: tail_trace.into_iter().collect(),
         hot_blocks: top_hot_blocks(&block_hits, 8),
         events: plat.events.into_values().collect(),
+        gaps: Vec::new(),
         traps: plat.traps,
     };
     (report, plat.framebuffer, trace_prog)

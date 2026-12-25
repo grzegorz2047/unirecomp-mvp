@@ -83,7 +83,10 @@ pub fn emit_c_project(
     let binary_stem = derive_binary_stem(target);
 
     let header_path = opts.out_dir.join("ur_aot_rt.h");
-    fs::write(&header_path, UR_AOT_RT_H)
+    let mmio_table_c = ur_runtime::platform::gba_mmio::generate_c11_gba_mmio_table();
+    let header_src = UR_AOT_RT_H.replace("/* @@UR_GBA_MMIO_TABLE@@ */", &mmio_table_c);
+    debug_assert!(!header_src.contains("@@UR_GBA_MMIO_TABLE@@"));
+    fs::write(&header_path, header_src)
         .map_err(|e| format!("failed to write {}: {e}", header_path.display()))?;
 
     let (c_src, blocks_emitted, insns_emitted, unimpl_emitted) =
@@ -293,6 +296,7 @@ fn generate_c_source(
             let _ = writeln!(out, "    static UrGba gba;");
             let _ = writeln!(out, "    ur_gba_init(&gba, UR_GBA_ROM, sizeof(UR_GBA_ROM));");
         }
+        let _ = writeln!(out, "    gba.enable_test_trap_mmio = args.enable_test_traps;");
         let _ = writeln!(out, "    UrCpu cpu;");
         let _ = writeln!(out, "    ur_cpu_init(&cpu, UR_ARCH_ARM7TDMI, 0x{:x}ULL);", program.entry_addr);
         let _ = writeln!(out, "    cpu.gpr[13] = 0x03007F00ULL;");

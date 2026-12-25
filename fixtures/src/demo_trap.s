@@ -19,18 +19,18 @@ _start:
     b       .banner_loop
 
 .trigger_traps:
-    @ Intentionally touch unimplemented MMIO registers to produce ShimTraps
-    ldr     r0, =0x04000082     @ SOUNDCNT_H
-    ldr     r1, =0x0B04
+    @ Intentionally touch unimplemented Joy Bus MMIO registers to produce ShimTraps
+    ldr     r0, =0x04000140     @ JOYCNT
+    ldr     r1, =0x0040
     strh    r1, [r0]
 
-    ldr     r0, =0x040000A0     @ FIFO_A
+    ldr     r0, =0x04000150     @ JOY_RECV
     ldr     r1, =0x12345678
     str     r1, [r0]
 
-    @ Intentionally call an unimplemented BIOS SWI
+    @ Intentionally call an unimplemented BIOS SWI (MultiBoot)
     mov     r0, #0x42
-    swi     #0x1F
+    swi     #0x25
 
     @ Present rendered banner frame
     swi     #0x05

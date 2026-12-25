@@ -91,7 +91,7 @@ mod tests {
             framebuffer: t_fb.as_ref(),
         });
         assert_eq!(tb.overall_status, CheckStatus::Warn);
-        assert!(tb.prompt_md.contains("FIFO_A"));
+        assert!(tb.prompt_md.contains("JOY_RECV"));
         assert!(tb.prompt_md.contains("Tail (last"));
 
         // 3. demo_homebrew.pkg: SFO + Orbis syscalls + JIT register parity

@@ -11,7 +11,8 @@ use std::process::Command;
 use std::time::Instant;
 use ur_core::formats::detect::LoadedTarget;
 use ur_core::json::{parse_json, JsonValue};
-use ur_runtime::{lift_target_cfg, run_target, RunConfig};
+use ur_ir::IrProgram;
+use ur_runtime::{lift_target_cfg, run_target, run_target_with_trace, RunConfig};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompilerKind {
@@ -142,12 +143,56 @@ impl DifferentialResult {
     }
 }
 
+/// Merges dynamically executed trace blocks with static CFG blocks.
+/// Trace blocks come first so runtime-copied IWRAM/EWRAM code and indirect targets always win.
+pub fn merge_ir_programs(
+    static_prog: IrProgram,
+    trace_prog: IrProgram,
+    max_insns: usize,
+) -> IrProgram {
+    let mut blocks = trace_prog.blocks;
+    let mut total_insns: usize = blocks.values().map(|b| b.guest_insns.len()).sum();
+    for (pc, blk) in static_prog.blocks {
+        if blocks.contains_key(&pc) {
+            continue;
+        }
+        if total_insns >= max_insns {
+            break;
+        }
+        total_insns += blk.guest_insns.len();
+        blocks.insert(pc, blk);
+    }
+    IrProgram {
+        arch: static_prog.arch,
+        entry_addr: static_prog.entry_addr,
+        blocks,
+    }
+}
+
 pub fn recompile_target(
     target: &LoadedTarget,
     opts: &RecompileOptions,
 ) -> Result<RecompileResult, String> {
-    let program = lift_target_cfg(target, opts.max_insns)?;
-    let emitted = emit_c_project(target, &program, opts)?;
+    let static_prog = lift_target_cfg(target, opts.max_insns)?;
+    let program = if opts.trace_guided {
+        let trace_cfg = RunConfig {
+            abi_override: opts.abi_override.clone(),
+            ..RunConfig::default()
+        };
+        let (_, _, trace_prog) = run_target_with_trace(target, &trace_cfg)?;
+        merge_ir_programs(static_prog, trace_prog, opts.max_insns.max(25_000))
+    } else {
+        static_prog
+    };
+    recompile_target_with_program(target, &program, opts)
+}
+
+pub fn recompile_target_with_program(
+    target: &LoadedTarget,
+    program: &IrProgram,
+    opts: &RecompileOptions,
+) -> Result<RecompileResult, String> {
+    let emitted = emit_c_project(target, program, opts)?;
 
     let mut binary_path = None;
     let mut backend_used = None;

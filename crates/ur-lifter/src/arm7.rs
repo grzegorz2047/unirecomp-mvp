@@ -380,7 +380,7 @@ fn lift_arm_insn(addr: u64, insn: u32, ops: &mut Vec<IrOp>) -> (String, bool, bo
             ops.push(IrOp::Store { addr: eff_addr, src: Operand::Reg(RegId::Guest(rd)), width });
         }
 
-        if (!p || w) && rn != PC_REG {
+        if (!p || w) && rn != PC_REG && !(l && rd == rn) {
             ops.push(IrOp::Alu {
                 op: alu_op,
                 width: Width::W32,
@@ -576,7 +576,7 @@ fn lift_arm_insn(addr: u64, insn: u32, ops: &mut Vec<IrOp>) -> (String, bool, bo
             ops.push(IrOp::Store { addr: eff_addr, src: Operand::Reg(RegId::Guest(rd)), width });
         }
 
-        if (!p || w) && rn != PC_REG {
+        if (!p || w) && rn != PC_REG && !(l && rd == rn) {
             ops.push(IrOp::Alu {
                 op: alu_op,
                 width: Width::W32,
@@ -650,11 +650,19 @@ fn lift_arm_insn(addr: u64, insn: u32, ops: &mut Vec<IrOp>) -> (String, bool, bo
                     _ => AluOp::Ror,
                 };
                 ops.push(IrOp::Alu {
+                    op: AluOp::And,
+                    width: Width::W32,
+                    dst: T3,
+                    lhs: Operand::Reg(RegId::Guest(rs)),
+                    rhs: Operand::Imm(0xFF),
+                    set_flags: false,
+                });
+                ops.push(IrOp::Alu {
                     op: alu,
                     width: Width::W32,
                     dst: T1,
                     lhs: Operand::Reg(rm_reg),
-                    rhs: Operand::Reg(RegId::Guest(rs)),
+                    rhs: Operand::Reg(T3),
                     set_flags: false,
                 });
                 (Operand::Reg(T1), format!("r{rm}, {} r{rs}", shift_name(shift_type)))
@@ -942,12 +950,13 @@ fn lift_thumb_insn(addr: u64, insn: u16, ops: &mut Vec<IrOp>) -> (String, bool, 
             if rbit {
                 ops.push(IrOp::Load { dst: T0, addr: SP, width: Width::W32, signed: false });
                 ops.push(IrOp::Alu { op: AluOp::Add, width: Width::W32, dst: SP, lhs: Operand::Reg(SP), rhs: Operand::Imm(4), set_flags: false });
+                ops.push(IrOp::Alu { op: AluOp::And, width: Width::W32, dst: T0, lhs: Operand::Reg(T0), rhs: Operand::Imm(0xFFFF_FFFE), set_flags: false });
                 ops.push(IrOp::Branch {
                     cond: Cond::Al,
                     target: BranchTarget::Reg(T0),
                     link: false,
                     link_ret: addr.wrapping_add(2),
-                    exchange_thumb: true,
+                    exchange_thumb: false,
                     push_ret_stack: false,
                 });
             }

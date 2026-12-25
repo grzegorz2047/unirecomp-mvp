@@ -1209,7 +1209,7 @@ mod imp {
         let mut unimpl_ops = 0usize;
 
         while cpu.halted == 0 && cpu.steps < cfg.max_steps {
-            if cpu.pc == BIOS_IRQ_RET || gba.vblank_irq_pending {
+            if cpu.pc == BIOS_IRQ_RET || (cpu.cpsr_irq_disable == 0 && gba.has_pending_irq()) {
                 let mut st = cpu.to_cpu_state();
                 gba_step_irq_hook(&mut gba, &mut st);
                 cpu.sync_from_cpu_state(&st);

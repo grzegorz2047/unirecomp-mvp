@@ -170,6 +170,13 @@ pub fn run_target(
     target: &LoadedTarget,
     cfg: &RunConfig,
 ) -> Result<(RunReport, Option<Framebuffer>), String> {
+    run_target_with_trace(target, cfg).map(|(report, fb, _)| (report, fb))
+}
+
+pub fn run_target_with_trace(
+    target: &LoadedTarget,
+    cfg: &RunConfig,
+) -> Result<(RunReport, Option<Framebuffer>, IrProgram), String> {
     let ep_bytes = target
         .entrypoint_bytes()
         .ok_or_else(|| "target has no executable entrypoint bytes".to_string())?;
@@ -243,7 +250,7 @@ fn top_hot_blocks(hits: &BTreeMap<u64, u64>, limit: usize) -> Vec<(u64, u64)> {
     v
 }
 
-fn run_gba(target: &LoadedTarget, rom: Vec<u8>, cfg: &RunConfig) -> (RunReport, Option<Framebuffer>) {
+fn run_gba(target: &LoadedTarget, rom: Vec<u8>, cfg: &RunConfig) -> (RunReport, Option<Framebuffer>, IrProgram) {
     let mut gba = GbaPlatform::new(rom);
     let mut cpu = CpuState::new(Arch::Arm7Tdmi, ROM_BASE);
     cpu.gpr[13] = 0x0300_7F00; // Standard GBA user stack in IWRAM
@@ -304,6 +311,13 @@ fn run_gba(target: &LoadedTarget, rom: Vec<u8>, cfg: &RunConfig) -> (RunReport, 
         .clone()
         .unwrap_or_else(|| format!("reached max_steps ({})", cfg.max_steps));
 
+    let blocks_lifted = cache.len();
+    let trace_prog = IrProgram {
+        arch: Arch::Arm7Tdmi,
+        entry_addr: ROM_BASE,
+        blocks: cache.into_iter().map(|((pc, _), blk)| (pc, blk)).collect(),
+    };
+
     let report = RunReport {
         target_kind: target.kind.as_str().to_string(),
         source_path: target.source_path.clone(),
@@ -311,7 +325,7 @@ fn run_gba(target: &LoadedTarget, rom: Vec<u8>, cfg: &RunConfig) -> (RunReport, 
         abi: "gba-arm7tdmi".to_string(),
         steps_executed: steps,
         frames_rendered: gba.frames_presented,
-        blocks_lifted: cache.len(),
+        blocks_lifted,
         unimplemented_ops: unimpl_ops,
         exit_code: cpu.exit_code,
         halt_reason,
@@ -324,7 +338,7 @@ fn run_gba(target: &LoadedTarget, rom: Vec<u8>, cfg: &RunConfig) -> (RunReport, 
         events: gba.events.into_values().collect(),
         traps: gba.traps,
     };
-    (report, Some(fb))
+    (report, Some(fb), trace_prog)
 }
 
 fn run_elf(
@@ -333,7 +347,7 @@ fn run_elf(
     bytes: &[u8],
     abi: AbiMode,
     cfg: &RunConfig,
-) -> (RunReport, Option<Framebuffer>) {
+) -> (RunReport, Option<Framebuffer>, IrProgram) {
     let mut plat = PosixOrbisPlatform::new(elf, bytes, abi);
     let mut cpu = CpuState::new(Arch::X86_64, elf.entry_addr);
     cpu.gpr[4] = INITIAL_RSP; // RSP
@@ -388,6 +402,13 @@ fn run_elf(
         .clone()
         .unwrap_or_else(|| format!("reached max_steps ({})", cfg.max_steps));
 
+    let blocks_lifted = cache.len();
+    let trace_prog = IrProgram {
+        arch: Arch::X86_64,
+        entry_addr: elf.entry_addr,
+        blocks: cache.into_iter().map(|((pc, _), blk)| (pc, blk)).collect(),
+    };
+
     let report = RunReport {
         target_kind: target.kind.as_str().to_string(),
         source_path: target.source_path.clone(),
@@ -395,7 +416,7 @@ fn run_elf(
         abi: abi.as_str().to_string(),
         steps_executed: steps,
         frames_rendered,
-        blocks_lifted: cache.len(),
+        blocks_lifted,
         unimplemented_ops: unimpl_ops,
         exit_code: cpu.exit_code,
         halt_reason,
@@ -408,7 +429,7 @@ fn run_elf(
         events: plat.events.into_values().collect(),
         traps: plat.traps,
     };
-    (report, plat.framebuffer)
+    (report, plat.framebuffer, trace_prog)
 }
 
 #[allow(clippy::too_many_arguments)]

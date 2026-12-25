@@ -308,23 +308,31 @@ impl CpuState {
                 }
             }
             AluOp::Sar => {
-                let sh = (b as u32).min(bits);
+                let sh = b as u32;
                 let signed_a = sign_extend(a, width);
-                let r = if sh >= bits {
-                    if signed_a < 0 { mask } else { 0 }
+                let (r, carry) = if sh == 0 {
+                    (a, self.flags.c)
+                } else if sh >= bits {
+                    let c = (a & sign) != 0;
+                    (if signed_a < 0 { mask } else { 0 }, c)
                 } else {
-                    ((signed_a >> sh) as u64) & mask
+                    let carry = ((a >> (sh - 1)) & 1) != 0;
+                    (((signed_a >> sh) as u64) & mask, carry)
                 };
-                (r, self.flags.c, self.flags.v)
+                (r, carry, self.flags.v)
             }
             AluOp::Ror => {
-                let sh = (b as u32) % bits;
-                let r = if sh == 0 {
-                    a
+                if b == 0 {
+                    (a, self.flags.c, self.flags.v)
                 } else {
-                    ((a >> sh) | (a << (bits - sh))) & mask
-                };
-                (r, self.flags.c, self.flags.v)
+                    let sh = (b as u32) % bits;
+                    let r = if sh == 0 {
+                        a
+                    } else {
+                        ((a >> sh) | (a << (bits - sh))) & mask
+                    };
+                    (r, (r & sign) != 0, self.flags.v)
+                }
             }
         };
 
@@ -424,5 +432,25 @@ mod tests {
         assert_eq!(cpu.exec_alu(AluOp::Rsc, Width::W32, 5, 10, true), 4);
         cpu.exec_alu(AluOp::Teq, Width::W32, 0xAA, 0xAA, true);
         assert!(cpu.flags.z);
+
+        // SAR carry-out: sh==0 preserves C; sh<32 takes bit (sh-1); sh>=32 takes sign bit
+        cpu.flags.c = true;
+        assert_eq!(cpu.exec_alu(AluOp::Sar, Width::W32, 0x0000_0002, 0, true), 2);
+        assert!(cpu.flags.c);
+        assert_eq!(cpu.exec_alu(AluOp::Sar, Width::W32, 0x0000_0002, 2, true), 0);
+        assert!(cpu.flags.c);
+        assert_eq!(cpu.exec_alu(AluOp::Sar, Width::W32, 0x8000_0000, 32, true), 0xFFFF_FFFF);
+        assert!(cpu.flags.c);
+        assert_eq!(cpu.exec_alu(AluOp::Sar, Width::W32, 0x7FFF_FFFF, 32, true), 0);
+        assert!(!cpu.flags.c);
+
+        // ROR carry-out: b==0 preserves C; otherwise bit 31 of result
+        cpu.flags.c = false;
+        assert_eq!(cpu.exec_alu(AluOp::Ror, Width::W32, 1, 0, true), 1);
+        assert!(!cpu.flags.c);
+        assert_eq!(cpu.exec_alu(AluOp::Ror, Width::W32, 1, 1, true), 0x8000_0000);
+        assert!(cpu.flags.c);
+        assert_eq!(cpu.exec_alu(AluOp::Ror, Width::W32, 1, 32, true), 1);
+        assert!(!cpu.flags.c);
     }
 }

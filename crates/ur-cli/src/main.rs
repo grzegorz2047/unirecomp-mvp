@@ -9,8 +9,9 @@ use ur_ai::{
     DiagnosticInput, SuiteEntrySummary,
 };
 use ur_codegen::{
-    discover_all_compilers, jit_self_check, maybe_run_embedded_bundle, recompile_target,
-    run_target_jit, verify_aot_against_interpreter, RecompileBackend, RecompileOptions,
+    discover_all_compilers, jit_self_check, maybe_run_embedded_bundle, merge_ir_programs,
+    recompile_target, recompile_target_with_program, run_target_jit,
+    verify_aot_against_interpreter, RecompileBackend, RecompileOptions,
 };
 use ur_core::fixtures::{
     extract_all_fixtures, load_demo_crt0_thumb_gba, load_demo_folder, load_demo_homebrew_pkg,
@@ -18,7 +19,7 @@ use ur_core::fixtures::{
 };
 use ur_core::formats::detect::{load_target, LoadedTarget};
 use ur_core::json::JsonValue;
-use ur_runtime::{lift_target_cfg, run_target, RunConfig};
+use ur_runtime::{lift_target_cfg, run_target, run_target_with_trace, RunConfig};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -74,7 +75,7 @@ USAGE:
   unirecomp inspect <path> [--json]
   unirecomp lift <path> [--max-insns N] [--format text|json]
   unirecomp run <path> [--jit] [--max-steps N] [--max-frames N] [--out-fb out.bmp] [--report report.json] [--trace N] [--strict] [--abi linux|orbis]
-  unirecomp recompile <path> --out-dir <DIR> [--build] [--verify] [--backend auto|c11|jit] [--cc <COMPILER>] [--max-insns N] [--max-steps N] [--max-frames N] [--abi linux|orbis] [--json]
+  unirecomp recompile <path> --out-dir <DIR> [--build] [--verify] [--trace-guided] [--backend auto|c11|jit] [--cc <COMPILER>] [--max-insns N] [--max-steps N] [--max-frames N] [--abi linux|orbis] [--json]
   unirecomp diagnose --all --out-dir <DIR> [--with-aot] [--cc <COMPILER>] [--max-insns N] [--max-steps N] [--max-frames N] [--json]
   unirecomp diagnose <path> [--out-dir <DIR>] [--with-aot] [--cc <COMPILER>] [--max-insns N] [--max-steps N] [--max-frames N] [--abi linux|orbis] [--json]
   unirecomp review <path> [alias for diagnose; also supports --out-bundle, --out-prompt, --endpoint, --model, --api-key, --out-review]
@@ -313,10 +314,11 @@ fn cmd_recompile(args: &[String]) -> Result<(), String> {
         other => return Err(format!("invalid --backend '{other}' (expected auto, c11, or jit)")),
     };
 
-    let max_insns = parse_flag_value(args, "--max-insns")
+    let trace_guided = args.iter().any(|a| a == "--trace-guided");
+    let user_max_insns = parse_flag_value(args, "--max-insns")
         .map(|s| s.parse::<usize>().map_err(|e| format!("invalid --max-insns: {e}")))
-        .transpose()?
-        .unwrap_or(2000);
+        .transpose()?;
+    let max_insns = user_max_insns.unwrap_or(if trace_guided { 25_000 } else { 2000 });
     let cc = parse_flag_value(args, "--cc").map(|s| s.to_string());
     let abi_override = parse_flag_value(args, "--abi").map(|s| s.to_string());
 
@@ -337,6 +339,7 @@ fn cmd_recompile(args: &[String]) -> Result<(), String> {
         backend,
         cc,
         abi_override,
+        trace_guided,
         ..RecompileOptions::default()
     };
     let result = recompile_target(&target, &opts)?;
@@ -644,10 +647,11 @@ fn diagnose_one_target(
     opts: &DiagnoseOpts,
 ) -> Result<DiagnosedTarget, String> {
     let ir = lift_target_cfg(target, opts.ir_max_insns).ok();
-    let (interp_report, interp_error, fb) = match run_target(target, &opts.run_cfg) {
-        Ok((r, fb)) => (Some(r), None, fb),
-        Err(e) => (None, Some(e), None),
-    };
+    let (interp_report, interp_error, fb, trace_prog) =
+        match run_target_with_trace(target, &opts.run_cfg) {
+            Ok((r, fb, tp)) => (Some(r), None, fb, Some(tp)),
+            Err(e) => (None, Some(e), None, None),
+        };
     let (jit_report, jit_error) = if interp_report.is_some() {
         match run_target_jit(target, &opts.run_cfg) {
             Ok((r, _)) => (Some(r), None),
@@ -681,9 +685,22 @@ fn diagnose_one_target(
             backend: RecompileBackend::Auto,
             cc: opts.cc.clone(),
             abi_override: opts.run_cfg.abi_override.clone(),
+            trace_guided: true,
             ..RecompileOptions::default()
         };
-        match recompile_target(target, &rec_opts) {
+        let rec_res = if let Some(tp) = trace_prog {
+            let static_prog = lift_target_cfg(target, opts.aot_max_insns);
+            match static_prog {
+                Ok(sp) => {
+                    let merged = merge_ir_programs(sp, tp, opts.aot_max_insns.max(25_000));
+                    recompile_target_with_program(target, &merged, &rec_opts)
+                }
+                Err(_) => recompile_target_with_program(target, &tp, &rec_opts),
+            }
+        } else {
+            recompile_target(target, &rec_opts)
+        };
+        match rec_res {
             Ok(res) => {
                 if let Some(bin) = res.binary_path.as_deref() {
                     match verify_aot_against_interpreter(target, bin, &opts.run_cfg) {
@@ -793,10 +810,10 @@ fn cmd_selftest(args: &[String]) -> Result<(), String> {
     // 2. GBA Trap demo
     let trap_gba = load_demo_trap_gba().map_err(|e| e.to_string())?;
     let (rep2, fb2) = run_target(&trap_gba, &RunConfig::default())?;
-    let has_sound = rep2.traps.iter().any(|t| t.address_or_id == 0x0400_0082);
-    let has_fifo = rep2.traps.iter().any(|t| t.address_or_id == 0x0400_00A0);
-    let has_swi = rep2.traps.iter().any(|t| t.address_or_id == 0x1F);
-    let ok2 = has_sound && has_fifo && has_swi;
+    let has_joycnt = rep2.traps.iter().any(|t| t.address_or_id == 0x0400_0140);
+    let has_joyrecv = rep2.traps.iter().any(|t| t.address_or_id == 0x0400_0150);
+    let has_swi = rep2.traps.iter().any(|t| t.address_or_id == 0x25);
+    let ok2 = has_joycnt && has_joyrecv && has_swi;
     if let (Some(ref d), Some(ref img)) = (&out_dir, &fb2) {
         img.write_bmp(&d.join("demo_trap.bmp")).map_err(|e| e.to_string())?;
     }
@@ -804,7 +821,7 @@ fn cmd_selftest(args: &[String]) -> Result<(), String> {
     checks.push(check_entry(
         "demo_trap.gba",
         ok2,
-        format!("traps={} soundcnt_h={has_sound} fifo_a={has_fifo} swi_1f={has_swi}", rep2.traps.len()),
+        format!("traps={} joycnt={has_joycnt} joy_recv={has_joyrecv} swi_25={has_swi}", rep2.traps.len()),
     ));
 
     // 3. Unencrypted PKG (Orbis-ABI x86-64 eboot.bin)

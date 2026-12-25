@@ -675,41 +675,74 @@ static inline void ur_traps_free(UrTrapList *list) {
     list->cap = 0;
 }
 
+/* @@UR_GBA_MMIO_TABLE@@ */
+
+static inline const UrGbaMmioSpec *ur_gba_mmio_lookup(uint64_t off) {
+    if (off > 0x3FFULL) return NULL;
+    uint16_t o = (uint16_t)off;
+    for (size_t i = 0u; i < UR_GBA_MMIO_TABLE_LEN; i++) {
+        if (o >= UR_GBA_MMIO_TABLE[i].start && o <= UR_GBA_MMIO_TABLE[i].end) {
+            return &UR_GBA_MMIO_TABLE[i];
+        }
+    }
+    return NULL;
+}
+
+static inline bool ur_gba_is_test_trap_mmio(uint64_t addr) {
+    return addr >= UR_GBA_TEST_TRAP_MMIO_0 && addr <= UR_GBA_TEST_TRAP_MMIO_1 + 3ULL;
+}
+
+static inline const char *ur_gba_test_trap_hint(uint64_t addr) {
+    if (addr >= UR_GBA_TEST_TRAP_MMIO_0 && addr <= UR_GBA_TEST_TRAP_MMIO_0 + 3ULL) {
+        return "UR_TEST_TRAP_0 (Synthetic test-only trap register)";
+    }
+    if (addr >= UR_GBA_TEST_TRAP_MMIO_1 && addr <= UR_GBA_TEST_TRAP_MMIO_1 + 3ULL) {
+        return "UR_TEST_TRAP_1 (Synthetic test-only trap register)";
+    }
+    return NULL;
+}
+
+static inline bool ur_gba_is_missing_mmio(uint64_t off) {
+    const UrGbaMmioSpec *s = ur_gba_mmio_lookup(off);
+    return !s || s->status == UR_MMIO_MISSING;
+}
+
 static inline const char *ur_gba_mmio_hint(uint64_t addr) {
-    if (addr == 0x04000000ULL) return "DISPCNT (LCD Control)";
-    if (addr == 0x04000004ULL) return "DISPSTAT (General LCD Status)";
-    if (addr == 0x04000006ULL) return "VCOUNT (Vertical Counter)";
-    if (addr >= 0x04000008ULL && addr <= 0x0400000FULL) return "BGxCNT (Background Control)";
-    if (addr >= 0x04000010ULL && addr <= 0x0400001FULL) return "BGxHOFS/VOFS (Background Scroll)";
-    if (addr >= 0x04000020ULL && addr <= 0x0400003FULL) return "BG2/BG3 Affine Parameters";
-    if (addr >= 0x04000040ULL && addr <= 0x0400004BULL) return "WIN0/WIN1/WININ/WINOUT (Windowing)";
-    if (addr >= 0x0400004CULL && addr <= 0x0400004DULL) return "MOSAIC (Mosaic Size)";
-    if (addr >= 0x04000050ULL && addr <= 0x04000055ULL) return "BLDCNT/BLDALPHA/BLDY (Color Blending)";
-    if (addr >= 0x04000060ULL && addr <= 0x0400007FULL) return "PSG Sound Channel 1-4";
-    if (addr == 0x04000080ULL) return "SOUNDCNT_L (Sound Control L/R)";
-    if (addr == 0x04000082ULL) return "SOUNDCNT_H (Direct Sound Control)";
-    if (addr == 0x04000084ULL) return "SOUNDCNT_X (Master Sound Control)";
-    if (addr >= 0x04000088ULL && addr <= 0x04000089ULL) return "SOUNDBIAS (Sound PWM Control)";
-    if (addr >= 0x04000090ULL && addr <= 0x0400009FULL) return "WAVE_RAM (Channel 3 Wave Pattern RAM)";
-    if (addr >= 0x040000A0ULL && addr <= 0x040000A3ULL) return "FIFO_A (Direct Sound A FIFO)";
-    if (addr >= 0x040000A4ULL && addr <= 0x040000A7ULL) return "FIFO_B (Direct Sound B FIFO)";
-    if (addr >= 0x040000B0ULL && addr <= 0x040000DFULL) return "DMA0-DMA3 Registers";
-    if (addr >= 0x04000100ULL && addr <= 0x0400010FULL) return "TM0-TM3 Timer Registers";
-    if (addr >= 0x04000120ULL && addr <= 0x0400012FULL) return "SIO (Serial Communication)";
-    if (addr == 0x04000130ULL) return "KEYINPUT (Button Status)";
-    if (addr == 0x04000132ULL) return "KEYCNT (Keypad Interrupt Control)";
-    if (addr >= 0x04000134ULL && addr <= 0x04000135ULL) return "RCNT (SIO Mode Select / General Purpose)";
-    if (addr >= 0x04000140ULL && addr <= 0x04000141ULL) return "JOYCNT (Joy Bus Control)";
-    if (addr >= 0x04000150ULL && addr <= 0x04000153ULL) return "JOY_RECV (Joy Bus Receive)";
-    if (addr >= 0x04000154ULL && addr <= 0x04000157ULL) return "JOY_TRANS (Joy Bus Transmit)";
-    if (addr >= 0x04000158ULL && addr <= 0x04000159ULL) return "JOYSTAT (Joy Bus Status)";
-    if (addr == 0x04000200ULL) return "IE (Interrupt Enable)";
-    if (addr == 0x04000202ULL) return "IF (Interrupt Request Flags)";
-    if (addr == 0x04000204ULL) return "WAITCNT (Game Pak Waitstate Control)";
-    if (addr == 0x04000208ULL) return "IME (Interrupt Master Enable)";
-    if (addr == 0x04000300ULL) return "POSTFLG (Post Boot Flag)";
-    if (addr == 0x04000301ULL) return "HALTCNT (Power Down Control)";
-    return "Unknown GBA MMIO Register";
+    if (addr >= 0x04000000ULL && addr < 0x04000400ULL) {
+        const UrGbaMmioSpec *s = ur_gba_mmio_lookup(addr - 0x04000000ULL);
+        if (s) return s->name;
+    }
+    return "Unknown GBA MMIO Register (consult GBATEK)";
+}
+
+static inline const char *ur_read_width_access(UrWidth w) {
+    switch (w) {
+        case UR_W8:  return "read.i8";
+        case UR_W16: return "read.i16";
+        case UR_W32: return "read.i32";
+        case UR_W64: return "read.i64";
+    }
+    return "read.i32";
+}
+
+static inline const char *ur_write_width_access(UrWidth w) {
+    switch (w) {
+        case UR_W8:  return "write.i8";
+        case UR_W16: return "write.i16";
+        case UR_W32: return "write.i32";
+        case UR_W64: return "write.i64";
+    }
+    return "write.i32";
+}
+
+static inline const char *ur_dma_timing3_hint(size_t ch) {
+    switch (ch) {
+        case 0u: return "DMA0CNT_H (start timing 3: Special / Sound FIFO)";
+        case 1u: return "DMA1CNT_H (start timing 3: Special / Sound FIFO)";
+        case 2u: return "DMA2CNT_H (start timing 3: Special / Sound FIFO)";
+        case 3u: return "DMA3CNT_H (start timing 3: Special / Sound FIFO)";
+        default: return "DMAxCNT_H (start timing 3: Special / Sound FIFO)";
+    }
 }
 
 static inline const char *ur_gba_swi_hint(uint32_t id) {
@@ -885,6 +918,7 @@ typedef struct {
     uint32_t frames_presented;
     uint16_t vcount;
     uint64_t step_accum;
+    bool enable_test_trap_mmio;
     UrTrapList traps;
 } UrGba;
 
@@ -912,24 +946,41 @@ static inline void ur_gba_ram_sha256(const UrGba *g, char out_hex[65]) {
     ur_sha256_finish_hex(&ctx, out_hex);
 }
 
-static inline bool ur_gba_io_known(uint64_t off) {
-    return (off <= 0x55ULL)
-        || (off >= 0x60ULL && off <= 0xA7ULL)
-        || (off >= 0xB0ULL && off <= 0xDFULL)
-        || (off >= 0x100ULL && off <= 0x10FULL)
-        || (off >= 0x120ULL && off <= 0x135ULL)
-        || (off >= 0x200ULL && off <= 0x209ULL)
-        || (off >= 0x300ULL && off <= 0x301ULL);
+static inline bool ur_gba_is_mapped(uint64_t a) {
+    return (a < 0x4000ULL)
+        || (a >= UR_GBA_EWRAM_BASE && a < 0x03000000ULL)
+        || (a >= UR_GBA_IWRAM_BASE && a < 0x04000000ULL)
+        || (a >= UR_GBA_IO_BASE && a < UR_GBA_IO_BASE + 0x400ULL)
+        || (a >= UR_GBA_PAL_BASE && a < 0x06000000ULL)
+        || (a >= UR_GBA_VRAM_BASE && a < 0x07000000ULL)
+        || (a >= UR_GBA_OAM_BASE && a < 0x08000000ULL)
+        || (a >= UR_GBA_ROM_BASE && a < 0x0E000000ULL)
+        || (a >= UR_GBA_SRAM_BASE && a < 0x0E020000ULL);
 }
 
-static inline void ur_gba_record_mmio_trap(UrGba *g, uint64_t pc, uint64_t addr, const char *access) {
+static inline void ur_gba_record_mmio_trap(UrGba *g, uint64_t pc, uint64_t addr, const char *access, const char *hint) {
     for (size_t i = 0; i < g->traps.len; i++) {
         UrTrap *t = &g->traps.items[i];
         if (strcmp(t->kind, "unimplemented_mmio") == 0 && t->address_or_id == addr && strcmp(t->access, access) == 0) {
             return;
         }
     }
-    ur_traps_push(&g->traps, "unimplemented_mmio", pc, addr, access, ur_gba_mmio_hint(addr));
+    const char *final_hint = hint ? hint : ur_gba_mmio_hint(addr);
+    if (g->enable_test_trap_mmio) {
+        const char *th = ur_gba_test_trap_hint(addr);
+        if (th) final_hint = th;
+    }
+    ur_traps_push(&g->traps, "unimplemented_mmio", pc, addr, access, final_hint);
+}
+
+static inline void ur_gba_record_unmapped_trap(UrGba *g, uint64_t pc, uint64_t addr, const char *access, const char *hint) {
+    for (size_t i = 0; i < g->traps.len; i++) {
+        UrTrap *t = &g->traps.items[i];
+        if (strcmp(t->kind, "unmapped_memory") == 0 && t->address_or_id == addr && strcmp(t->access, access) == 0) {
+            return;
+        }
+    }
+    ur_traps_push(&g->traps, "unmapped_memory", pc, addr, access, hint);
 }
 
 static inline uint8_t ur_gba_flash_read(const UrGba *g, size_t off) {
@@ -1087,9 +1138,13 @@ static inline void ur_gba_tick_timers(UrGba *g, uint64_t cycles) {
 static inline uint64_t ur_gba_read(UrGba *g, uint64_t pc, uint64_t addr, UrWidth w) {
     uint64_t a = addr & 0xFFFFFFFFULL;
     if (a >= UR_GBA_IO_BASE && a < UR_GBA_IO_BASE + 0x400ULL) {
-        if (!ur_gba_io_known(a - UR_GBA_IO_BASE)) {
-            ur_gba_record_mmio_trap(g, pc, a, "read");
+        if (g->enable_test_trap_mmio && ur_gba_is_test_trap_mmio(a)) {
+            ur_gba_record_mmio_trap(g, pc, a, "read", ur_gba_test_trap_hint(a));
+        } else if (ur_gba_is_missing_mmio(a - UR_GBA_IO_BASE)) {
+            ur_gba_record_mmio_trap(g, pc, a, "read", NULL);
         }
+    } else if (!ur_gba_is_mapped(a)) {
+        ur_gba_record_unmapped_trap(g, pc, a, ur_read_width_access(w), "Unmapped GBA bus read");
     }
     uint64_t val = 0;
     size_t n = (size_t)w / 8u;
@@ -1188,8 +1243,23 @@ static inline void ur_gba_write(UrGba *g, uint64_t pc, uint64_t addr, UrWidth w,
     size_t n = (size_t)w / 8u;
     if (a >= UR_GBA_IO_BASE && a < UR_GBA_IO_BASE + 0x400ULL) {
         size_t off = (size_t)(a - UR_GBA_IO_BASE);
-        if (!ur_gba_io_known((uint64_t)off)) {
-            ur_gba_record_mmio_trap(g, pc, a, "write");
+        if ((g->enable_test_trap_mmio && ur_gba_is_test_trap_mmio(a)) || ur_gba_is_missing_mmio((uint64_t)off)) {
+            ur_gba_record_mmio_trap(g, pc, a, "write", NULL);
+        }
+        if (w == UR_W32 && off + 2u < 0x400u) {
+            uint64_t a2 = a + 2ULL;
+            bool t1 = g->enable_test_trap_mmio && ur_gba_is_test_trap_mmio(a);
+            bool t2 = g->enable_test_trap_mmio && ur_gba_is_test_trap_mmio(a2);
+            bool same_test = t1 && t2 && (strcmp(ur_gba_test_trap_hint(a), ur_gba_test_trap_hint(a2)) == 0);
+            const UrGbaMmioSpec *s1 = ur_gba_mmio_lookup((uint64_t)off);
+            const UrGbaMmioSpec *s2 = ur_gba_mmio_lookup((uint64_t)(off + 2u));
+            bool same_non_partial = !t1 && !t2 && (
+                (s1 && s2 && s1->start == s2->start && s1->status != UR_MMIO_PARTIAL)
+                || (!s1 && !s2)
+            );
+            if (!same_test && !same_non_partial && (t2 || ur_gba_is_missing_mmio((uint64_t)(off + 2u)))) {
+                ur_gba_record_mmio_trap(g, pc, a2, "write", NULL);
+            }
         }
         bool old_timer_en[4];
         bool old_dma_en[4];
@@ -1239,8 +1309,11 @@ static inline void ur_gba_write(UrGba *g, uint64_t pc, uint64_t addr, UrWidth w,
                     | ((uint32_t)g->io[base + 2] << 16) | ((uint32_t)g->io[base + 3] << 24);
                 g->dma_dad_cur[ch] = (uint32_t)g->io[base + 4] | ((uint32_t)g->io[base + 5] << 8)
                     | ((uint32_t)g->io[base + 6] << 16) | ((uint32_t)g->io[base + 7] << 24);
-                if (((g->io[base + 11u] >> 4) & 3u) == 0u) {
+                uint8_t timing = (uint8_t)((g->io[base + 11u] >> 4) & 3u);
+                if (timing == 0u) {
                     ur_gba_run_dma_ch(g, ch, 0u);
+                } else if (timing == 3u) {
+                    ur_gba_record_mmio_trap(g, pc, UR_GBA_IO_BASE + (uint64_t)base + 10ULL, "dma_timing_3", ur_dma_timing3_hint(ch));
                 }
             }
         }
@@ -1263,8 +1336,11 @@ static inline void ur_gba_write(UrGba *g, uint64_t pc, uint64_t addr, UrWidth w,
             g->oam[(ea - UR_GBA_OAM_BASE) & 0x3FFULL] = b;
         } else if (ea >= UR_GBA_SRAM_BASE && ea < 0x0E020000ULL) {
             ur_gba_flash_write(g, (size_t)((ea - UR_GBA_SRAM_BASE) & 0xFFFFULL), b);
-        } else if (i == 0u) {
-            ur_traps_push(&g->traps, "unmapped_memory", pc, a, "write", "Unmapped GBA bus write");
+        } else if (i == 0u && !ur_gba_is_agbprint(a)) {
+            const char *h = (a >= UR_GBA_ROM_BASE && a < 0x0E000000ULL)
+                ? "Cartridge ROM-space write (GPIO/RTC or read-only ROM)"
+                : "Unmapped GBA bus write";
+            ur_gba_record_unmapped_trap(g, pc, a, ur_write_width_access(w), h);
         }
     }
 }
@@ -1614,9 +1690,13 @@ static inline void ur_gba_swi(UrGba *g, uint64_t pc, uint32_t swi_num, UrCpu *cp
             ur_write_gpr(cpu, 0, UR_W32, (uint64_t)(uint32_t)freq);
             break;
         }
-        default:
-            ur_traps_push(&g->traps, "unimplemented_syscall", pc, (uint64_t)num, "swi", ur_gba_swi_hint(num));
+        default: {
+            const char *hint = (g->enable_test_trap_mmio && num == UR_GBA_TEST_TRAP_SWI)
+                ? "UR_TEST_TRAP_SWI (Synthetic test-only SWI)"
+                : ur_gba_swi_hint(num);
+            ur_traps_push(&g->traps, "unimplemented_syscall", pc, (uint64_t)num, "swi", hint);
             break;
+        }
     }
 }
 
@@ -2171,6 +2251,7 @@ typedef struct {
     const char *out_fb;
     bool json;
     bool strict;
+    bool enable_test_traps;
 } UrCliArgs;
 
 static inline UrCliArgs ur_parse_args(int argc, char **argv) {
@@ -2180,11 +2261,14 @@ static inline UrCliArgs ur_parse_args(int argc, char **argv) {
     args.out_fb = NULL;
     args.json = false;
     args.strict = false;
+    args.enable_test_traps = false;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--json") == 0) {
             args.json = true;
         } else if (strcmp(argv[i], "--strict") == 0) {
             args.strict = true;
+        } else if (strcmp(argv[i], "--enable-test-traps") == 0) {
+            args.enable_test_traps = true;
         } else if (strcmp(argv[i], "--max-steps") == 0 && i + 1 < argc) {
             args.max_steps = strtoull(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--max-frames") == 0 && i + 1 < argc) {

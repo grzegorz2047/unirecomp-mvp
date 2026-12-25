@@ -670,6 +670,9 @@ pub fn verify_aot_against_interpreter(
     if cfg.strict {
         cmd.arg("--strict");
     }
+    if cfg.enable_test_trap_mmio {
+        cmd.arg("--enable-test-traps");
+    }
     if let Some(parent) = abs_bin.parent() {
         if !parent.as_os_str().is_empty() {
             cmd.current_dir(parent);

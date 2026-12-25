@@ -2,8 +2,14 @@
 //! generic IRQ/VCount hook, SIO/RCNT, Audio MMIO, Flash 128 KB, BIOS HLE, and PPU Mode 0-4/OBJ/Fade.
 
 use crate::cpu::CpuState;
-use crate::trap::{gba_mmio_hint, gba_swi_hint, PlatformEvent, ShimTrap, TrapKind};
-use std::collections::BTreeMap;
+use crate::platform::gba_mmio::{
+    is_agbprint_addr, is_test_trap_mmio, lookup_gba_mmio, test_trap_mmio_hint, MmioStatus,
+    TEST_TRAP_SWI,
+};
+use crate::trap::{
+    gba_swi_hint, GapImpact, HardwareGap, PlatformEvent, ShimTrap, TrapKind,
+};
+use std::collections::{BTreeMap, BTreeSet};
 use ur_core::image::Framebuffer;
 use ur_ir::{RegId, Width};
 
@@ -102,12 +108,18 @@ pub struct GbaPlatform {
     pub frames_presented: u32,
     pub vcount: u16,
     pub step_accum: u64,
+    pub enable_test_trap_mmio: bool,
     pub traps: Vec<ShimTrap>,
     pub events: BTreeMap<(String, u64), PlatformEvent>,
+    pub gaps: BTreeMap<(MmioStatus, String, u64), HardwareGap>,
 }
 
 impl GbaPlatform {
     pub fn new(rom: Vec<u8>) -> Self {
+        Self::new_with_test_traps(rom, false)
+    }
+
+    pub fn new_with_test_traps(rom: Vec<u8>, enable_test_trap_mmio: bool) -> Self {
         let mut io = vec![0u8; 0x400];
         // SOUNDBIAS (0x0400_0088) defaults to 0x0200.
         io[0x88] = 0x00;
@@ -136,9 +148,78 @@ impl GbaPlatform {
             frames_presented: 0,
             vcount: 0,
             step_accum: 0,
+            enable_test_trap_mmio,
             traps: Vec::new(),
             events: BTreeMap::new(),
+            gaps: BTreeMap::new(),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_gap(
+        &mut self,
+        status: MmioStatus,
+        category: &str,
+        addr: u64,
+        name: &str,
+        detail: &str,
+        guest_pc: u64,
+        value: Option<u64>,
+    ) {
+        let key = (status, category.to_string(), addr);
+        if let Some(g) = self.gaps.get_mut(&key) {
+            g.count = g.count.saturating_add(1);
+            g.last_guest_pc = guest_pc;
+            if value.is_some() {
+                g.last_value = value;
+            }
+        } else {
+            let impact = match status {
+                MmioStatus::Missing | MmioStatus::Partial => GapImpact::High,
+                MmioStatus::Stub => GapImpact::Medium,
+                MmioStatus::Ignored | MmioStatus::Implemented => GapImpact::Low,
+            };
+            self.gaps.insert(
+                key,
+                HardwareGap {
+                    status,
+                    category: category.to_string(),
+                    address_or_id: addr,
+                    name: name.to_string(),
+                    detail: detail.to_string(),
+                    count: 1,
+                    first_guest_pc: guest_pc,
+                    last_guest_pc: guest_pc,
+                    last_value: value,
+                    impact,
+                },
+            );
+        }
+    }
+
+    pub fn finalize_gaps(&self, tail_trace: &[crate::engine::TraceEntry]) -> Vec<HardwareGap> {
+        let tail_pcs: BTreeSet<u64> = tail_trace.iter().map(|e| e.pc).collect();
+        let mut out: Vec<HardwareGap> = self
+            .gaps
+            .values()
+            .cloned()
+            .map(|mut g| {
+                if g.is_active()
+                    && (tail_pcs.contains(&g.last_guest_pc) || tail_pcs.contains(&g.first_guest_pc))
+                {
+                    g.impact = GapImpact::LoopBlocker;
+                }
+                g
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a.impact
+                .cmp(&b.impact)
+                .then_with(|| b.count.cmp(&a.count))
+                .then_with(|| a.status_rank().cmp(&b.status_rank()))
+                .then_with(|| a.address_or_id.cmp(&b.address_or_id))
+        });
+        out
     }
 
     pub fn ram_sha256_hex(&self) -> String {
@@ -407,34 +488,210 @@ impl GbaPlatform {
         ])
     }
 
-    fn is_known_io(off: u64) -> bool {
-        // Joy Bus (0x140..=0x159) stays intentionally unimplemented for demo_trap.gba.
-        matches!(
-            off,
-            0x00..=0x55
-                | 0x60..=0xA7
-                | 0xB0..=0xDF
-                | 0x100..=0x10F
-                | 0x120..=0x135
-                | 0x200..=0x209
-                | 0x300..=0x301
-        )
+    fn inspect_io_write_lane(
+        &mut self,
+        guest_pc: u64,
+        lane_off: u64,
+        lane_val16: u16,
+        lane_mask16: u16,
+        raw_val: u64,
+    ) {
+        let addr = IO_BASE + lane_off;
+        if self.enable_test_trap_mmio && is_test_trap_mmio(addr) {
+            let hint = test_trap_mmio_hint(addr).unwrap_or("UR_TEST_TRAP");
+            self.record_mmio_trap_custom(guest_pc, addr, "write", Some(raw_val), hint);
+            self.record_gap(
+                MmioStatus::Missing,
+                "mmio",
+                addr,
+                hint,
+                "synthetic test-only trap register",
+                guest_pc,
+                Some(raw_val),
+            );
+            return;
+        }
+        match lookup_gba_mmio(lane_off) {
+            None => {
+                self.record_mmio_trap_custom(
+                    guest_pc,
+                    addr,
+                    "write",
+                    Some(raw_val),
+                    "Unknown GBA MMIO Register (consult GBATEK)",
+                );
+                self.record_gap(
+                    MmioStatus::Missing,
+                    "mmio",
+                    addr,
+                    "Unknown GBA MMIO",
+                    "unlisted GBA MMIO write",
+                    guest_pc,
+                    Some(raw_val),
+                );
+            }
+            Some(spec) => match spec.status {
+                MmioStatus::Missing => {
+                    self.record_mmio_trap_custom(
+                        guest_pc,
+                        addr,
+                        "write",
+                        Some(raw_val),
+                        spec.name,
+                    );
+                    self.record_gap(
+                        MmioStatus::Missing,
+                        "mmio",
+                        addr,
+                        spec.name,
+                        spec.note,
+                        guest_pc,
+                        Some(raw_val),
+                    );
+                }
+                MmioStatus::Stub => {
+                    self.record_gap(
+                        MmioStatus::Stub,
+                        "mmio",
+                        addr,
+                        spec.name,
+                        spec.note,
+                        guest_pc,
+                        Some(raw_val),
+                    );
+                }
+                MmioStatus::Ignored => {
+                    self.record_gap(
+                        MmioStatus::Ignored,
+                        "mmio",
+                        addr,
+                        spec.name,
+                        spec.note,
+                        guest_pc,
+                        Some(raw_val),
+                    );
+                }
+                MmioStatus::Implemented => {
+                    self.record_event("mmio_write", addr, spec.name, Some(raw_val));
+                }
+                MmioStatus::Partial => {
+                    let unsupported = (lane_val16 & lane_mask16) & !spec.supported_mask;
+                    let special_mode = (lane_off <= 1 && (lane_val16 & 7) == 5)
+                        || ((0x50..=0x51).contains(&lane_off) && ((lane_val16 >> 6) & 3) == 1);
+                    if unsupported != 0 || special_mode {
+                        self.record_gap(
+                            MmioStatus::Partial,
+                            "mmio",
+                            IO_BASE + spec.start as u64,
+                            spec.name,
+                            &format!("{}; unsupported_bits=0x{unsupported:04x}", spec.note),
+                            guest_pc,
+                            Some(raw_val),
+                        );
+                    }
+                    self.record_event("mmio_write", addr, spec.name, Some(raw_val));
+                }
+            },
+        }
     }
 
     pub fn read_mem(&mut self, guest_pc: u64, addr: u64, width: Width) -> u64 {
         let a = addr & 0xFFFF_FFFF;
         let is_io = (IO_BASE..IO_BASE + 0x400).contains(&a);
-        let known_io = is_io && Self::is_known_io(a - IO_BASE);
-        if is_io && !known_io {
-            self.record_mmio_trap(guest_pc, a, "read", None);
-        }
         let mut val = 0u64;
+        let mut any_unmapped = false;
         for i in 0..width.bytes() {
-            let b = self.read_byte_pure(a.wrapping_add(i as u64)).unwrap_or(0);
-            val |= (b as u64) << (i * 8);
+            match self.read_byte_pure(a.wrapping_add(i as u64)) {
+                Some(b) => val |= (b as u64) << (i * 8),
+                None => any_unmapped = true,
+            }
         }
-        if known_io {
-            self.record_event("mmio_read", a, gba_mmio_hint(a), Some(val));
+        if is_io {
+            if self.enable_test_trap_mmio && is_test_trap_mmio(a) {
+                let hint = test_trap_mmio_hint(a).unwrap_or("UR_TEST_TRAP");
+                self.record_mmio_trap_custom(guest_pc, a, "read", None, hint);
+                self.record_gap(
+                    MmioStatus::Missing,
+                    "mmio",
+                    a,
+                    hint,
+                    "synthetic test-only trap register",
+                    guest_pc,
+                    None,
+                );
+            } else {
+                match lookup_gba_mmio(a - IO_BASE) {
+                    None => {
+                        self.record_mmio_trap_custom(
+                            guest_pc,
+                            a,
+                            "read",
+                            None,
+                            "Unknown GBA MMIO Register (consult GBATEK)",
+                        );
+                        self.record_gap(
+                            MmioStatus::Missing,
+                            "mmio",
+                            a,
+                            "Unknown GBA MMIO",
+                            "unlisted GBA MMIO read",
+                            guest_pc,
+                            None,
+                        );
+                    }
+                    Some(spec) => match spec.status {
+                        MmioStatus::Missing => {
+                            self.record_mmio_trap_custom(guest_pc, a, "read", None, spec.name);
+                            self.record_gap(
+                                MmioStatus::Missing,
+                                "mmio",
+                                a,
+                                spec.name,
+                                spec.note,
+                                guest_pc,
+                                None,
+                            );
+                        }
+                        MmioStatus::Stub => {
+                            self.record_gap(
+                                MmioStatus::Stub,
+                                "mmio",
+                                a,
+                                spec.name,
+                                spec.note,
+                                guest_pc,
+                                Some(val),
+                            );
+                        }
+                        MmioStatus::Ignored => {
+                            self.record_gap(
+                                MmioStatus::Ignored,
+                                "mmio",
+                                a,
+                                spec.name,
+                                spec.note,
+                                guest_pc,
+                                Some(val),
+                            );
+                        }
+                        MmioStatus::Implemented | MmioStatus::Partial => {
+                            self.record_event("mmio_read", a, spec.name, Some(val));
+                        }
+                    },
+                }
+            }
+        } else if any_unmapped && self.read_byte_pure(a).is_none() {
+            let access = format!("read.{}", width.as_str());
+            self.record_unmapped_trap(guest_pc, a, &access, None, "Unmapped GBA bus read");
+            self.record_gap(
+                MmioStatus::Missing,
+                "memory",
+                a,
+                "Unmapped GBA bus read",
+                &format!("{access} from unmapped address 0x{a:08x} returned 0"),
+                guest_pc,
+                None,
+            );
         }
         val
     }
@@ -445,11 +702,44 @@ impl GbaPlatform {
 
         if (IO_BASE..IO_BASE + 0x400).contains(&a) {
             let off = (a - IO_BASE) as usize;
-            let known = Self::is_known_io(off as u64);
-            if known {
-                self.record_event("mmio_write", a, gba_mmio_hint(a), Some(val & width.mask()));
-            } else {
-                self.record_mmio_trap(guest_pc, a, "write", Some(val & width.mask()));
+            let raw_val = val & width.mask();
+            match width {
+                Width::W32 => {
+                    self.inspect_io_write_lane(guest_pc, off as u64, val as u16, 0xFFFF, raw_val);
+                    if off + 2 < 0x400 {
+                        let t1 = self.enable_test_trap_mmio && is_test_trap_mmio(a);
+                        let t2 = self.enable_test_trap_mmio && is_test_trap_mmio(a + 2);
+                        let same_test = t1 && t2 && test_trap_mmio_hint(a) == test_trap_mmio_hint(a + 2);
+                        let s1 = lookup_gba_mmio(off as u64);
+                        let s2 = lookup_gba_mmio((off + 2) as u64);
+                        let same_non_partial = !t1 && !t2 && match (s1, s2) {
+                            (Some(x), Some(y)) => x.start == y.start && x.status != MmioStatus::Partial,
+                            (None, None) => true,
+                            _ => false,
+                        };
+                        if !same_test && !same_non_partial {
+                            self.inspect_io_write_lane(
+                                guest_pc,
+                                (off + 2) as u64,
+                                (val >> 16) as u16,
+                                0xFFFF,
+                                raw_val,
+                            );
+                        }
+                    }
+                }
+                Width::W16 => {
+                    self.inspect_io_write_lane(guest_pc, off as u64, val as u16, 0xFFFF, raw_val);
+                }
+                Width::W8 => {
+                    let sh = ((off & 1) * 8) as u32;
+                    let lane_val16 = ((val & 0xFF) as u16) << sh;
+                    let lane_mask16 = 0x00FFu16 << sh;
+                    self.inspect_io_write_lane(guest_pc, off as u64, lane_val16, lane_mask16, raw_val);
+                }
+                Width::W64 => {
+                    self.inspect_io_write_lane(guest_pc, off as u64, val as u16, 0xFFFF, raw_val);
+                }
             }
 
             let old_timer_en = [
@@ -514,6 +804,15 @@ impl GbaPlatform {
                 if (self.io[0x129] & 0x40) != 0 {
                     self.io[0x202] |= 0x80; // Serial IRQ
                 }
+                self.record_gap(
+                    MmioStatus::Partial,
+                    "mmio",
+                    0x0400_0128,
+                    "SIOCNT",
+                    "disconnected SIO transfer simulated (no link cable peer)",
+                    guest_pc,
+                    Some(raw_val),
+                );
             }
 
             // DMA0..DMA3 enable rising edge.
@@ -536,6 +835,25 @@ impl GbaPlatform {
                     let timing = (self.io[base + 11] >> 4) & 3;
                     if timing == 0 {
                         self.run_dma_channel(ch, 0);
+                    } else if timing == 3 {
+                        let dma_cnt_addr = IO_BASE + (base as u64) + 10;
+                        let cnt_h = u16::from_le_bytes([self.io[base + 10], self.io[base + 11]]) as u64;
+                        self.record_mmio_trap_custom(
+                            guest_pc,
+                            dma_cnt_addr,
+                            "dma_timing_3",
+                            Some(cnt_h),
+                            &format!("DMA{ch}CNT_H (start timing 3: Special / Sound FIFO)"),
+                        );
+                        self.record_gap(
+                            MmioStatus::Missing,
+                            "dma",
+                            dma_cnt_addr,
+                            &format!("DMA{ch}CNT_H (timing 3: Special / Sound FIFO)"),
+                            "DMA start timing 3 (Sound FIFO / Video Capture) is not implemented; transfer never starts",
+                            guest_pc,
+                            Some(cnt_h),
+                        );
                     }
                 }
             }
@@ -562,18 +880,54 @@ impl GbaPlatform {
             } else if (SRAM_BASE..0x0E02_0000).contains(&ea) {
                 self.flash_write_byte(((ea - SRAM_BASE) & 0xFFFF) as usize, b);
             } else if i == 0 {
-                self.traps.push(ShimTrap {
-                    kind: TrapKind::UnmappedMemory,
-                    guest_pc,
-                    address_or_id: a,
-                    access: format!("write.{}", width.as_str()),
-                    value: Some(val & width.mask()),
-                    symbol_hint: "Unmapped GBA bus write".into(),
-                    suggested_rust_stub: format!(
-                        "// Verify memory map for 0x{a:08x} (write value 0x{:x})",
-                        val & width.mask()
-                    ),
-                });
+                let raw_val = val & width.mask();
+                if is_agbprint_addr(a) {
+                    self.record_gap(
+                        MmioStatus::Ignored,
+                        "debug_io",
+                        a,
+                        "AGBPrint (ROM debug print channel)",
+                        "write to devkit debug print channel in ROM space (0x09FE2xxx/0x09FFFxxx); safe to ignore",
+                        guest_pc,
+                        Some(raw_val),
+                    );
+                } else if (ROM_BASE..0x0E00_0000).contains(&a) {
+                    let access = format!("write.{}", width.as_str());
+                    self.record_unmapped_trap(
+                        guest_pc,
+                        a,
+                        &access,
+                        Some(raw_val),
+                        "Cartridge ROM-space write (GPIO/RTC or read-only ROM)",
+                    );
+                    self.record_gap(
+                        MmioStatus::Missing,
+                        "memory",
+                        a,
+                        "Cartridge ROM-space write",
+                        "write to read-only ROM or unimplemented cartridge GPIO/RTC",
+                        guest_pc,
+                        Some(raw_val),
+                    );
+                } else {
+                    let access = format!("write.{}", width.as_str());
+                    self.record_unmapped_trap(
+                        guest_pc,
+                        a,
+                        &access,
+                        Some(raw_val),
+                        "Unmapped GBA bus write",
+                    );
+                    self.record_gap(
+                        MmioStatus::Missing,
+                        "memory",
+                        a,
+                        "Unmapped GBA bus write",
+                        &format!("{access} to unmapped address 0x{a:08x}"),
+                        guest_pc,
+                        Some(raw_val),
+                    );
+                }
             }
         }
     }
@@ -1041,7 +1395,20 @@ impl GbaPlatform {
                 self.record_event("swi", 0x1F, gba_swi_hint(0x1F), Some((freq as u32) as u64));
             }
             other => {
-                let hint = gba_swi_hint(other);
+                let hint = if self.enable_test_trap_mmio && other == TEST_TRAP_SWI {
+                    "UR_TEST_TRAP_SWI (Synthetic test-only SWI)"
+                } else {
+                    gba_swi_hint(other)
+                };
+                self.record_gap(
+                    MmioStatus::Missing,
+                    "swi",
+                    other as u64,
+                    hint,
+                    "BIOS SWI not implemented",
+                    guest_pc,
+                    Some(cpu.gpr[0]),
+                );
                 self.traps.push(ShimTrap {
                     kind: TrapKind::UnimplementedSyscall,
                     guest_pc,
@@ -1058,20 +1425,54 @@ impl GbaPlatform {
         }
     }
 
-    fn record_mmio_trap(&mut self, guest_pc: u64, addr: u64, access: &str, value: Option<u64>) {
+    fn record_mmio_trap_custom(
+        &mut self,
+        guest_pc: u64,
+        addr: u64,
+        access: &str,
+        value: Option<u64>,
+        hint: &str,
+    ) {
         if self.traps.iter().any(|t| {
             t.kind == TrapKind::UnimplementedMmio && t.address_or_id == addr && t.access == access
         }) {
             return;
         }
-        let hint = gba_mmio_hint(addr);
+        let off = addr.saturating_sub(IO_BASE);
         let stub = format!(
-            "0x{:04x} => {{ /* {hint} ({access}) val={:?} */ }}",
-            addr - IO_BASE,
+            "0x{off:04x} => {{ /* {hint} ({access}) val={:?} */ }}",
             value.map(|v| format!("0x{v:x}"))
         );
         self.traps.push(ShimTrap {
             kind: TrapKind::UnimplementedMmio,
+            guest_pc,
+            address_or_id: addr,
+            access: access.to_string(),
+            value,
+            symbol_hint: hint.to_string(),
+            suggested_rust_stub: stub,
+        });
+    }
+
+    fn record_unmapped_trap(
+        &mut self,
+        guest_pc: u64,
+        addr: u64,
+        access: &str,
+        value: Option<u64>,
+        hint: &str,
+    ) {
+        if self.traps.iter().any(|t| {
+            t.kind == TrapKind::UnmappedMemory && t.address_or_id == addr && t.access == access
+        }) {
+            return;
+        }
+        let stub = format!(
+            "/* {hint} @0x{addr:08x} ({access}) val={:?} */",
+            value.map(|v| format!("0x{v:x}"))
+        );
+        self.traps.push(ShimTrap {
+            kind: TrapKind::UnmappedMemory,
             guest_pc,
             address_or_id: addr,
             access: access.to_string(),

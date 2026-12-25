@@ -144,6 +144,7 @@ pub fn maybe_run_embedded_bundle() -> Result<bool, String> {
         match args[i].as_str() {
             "--json" => as_json = true,
             "--strict" => cfg.strict = true,
+            "--enable-test-traps" => cfg.enable_test_trap_mmio = true,
             "--max-steps" if i + 1 < args.len() => {
                 i += 1;
                 cfg.max_steps = args[i]

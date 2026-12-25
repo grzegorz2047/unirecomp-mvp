@@ -1,5 +1,7 @@
 pub mod cpu;
 pub mod engine;
+pub mod mgba;
+pub mod oracle;
 pub mod platform;
 pub mod stop_analysis;
 pub mod trap;
@@ -7,6 +9,18 @@ pub mod trap;
 pub use engine::{
     lift_target_cfg, run_target, run_target_diagnostic, run_target_with_trace,
     DiagnosticRunOutput, FrameCheckpoint, FramebufferSummary, RunConfig, RunReport, TraceEntry,
+};
+pub use mgba::{
+    ensure_mgba_bridge_binary, probe_mgba_support, GdbRspOracle, LibMgbaOracle,
+    MgbaBridgeAvailability, RecordedJsonOracle,
+};
+pub use oracle::{
+    compare_checkpoint_frame, compare_checkpoint_pc, compare_framebuffers, compare_step_by_step,
+    fnv1a64_words, parse_hex_u32, parse_hex_u64, render_diff_framebuffer, CheckpointCompareReport,
+    CheckpointSnapshot, CpuSnapshot, FramebufferDiff, GbaDebugSession, MemByteDiff,
+    MemoryRegionFingerprints, MemoryRegionHashes, MemorySliceSnapshot, MemoryWatch, OracleBackend,
+    OracleState, RecordedOracleData, RegDiff, StepCompareReport, StepMismatch, StepOneResult,
+    StepSnapshot, RAM_REGION_SPECS,
 };
 pub use platform::gba_clock::{
     GBA_AUDIO_SAMPLE_RATE_HZ, GBA_CPU_HZ, GBA_CYCLES_PER_AUDIO_SAMPLE, GBA_CYCLES_PER_FRAME,

@@ -279,7 +279,7 @@ fn resolve_abi(target: &LoadedTarget, override_abi: Option<&str>) -> AbiMode {
     }
 }
 
-enum Bus<'a> {
+pub(crate) enum Bus<'a> {
     Gba(&'a mut GbaPlatform),
     Posix(&'a mut PosixOrbisPlatform),
 }
@@ -710,142 +710,18 @@ fn execute_block(
         }
 
         let slice = &block.ops[gi.ir_start..gi.ir_start + gi.ir_len];
-        let mut idx = 0usize;
-        while idx < slice.len() {
-            let op = &slice[idx];
-            idx += 1;
-            match op {
-                IrOp::MovImm { dst, width, val } => cpu.write_reg(*dst, *width, *val),
-                IrOp::MovReg { dst, width, src, set_flags } => {
-                    let v = cpu.read_reg(*src);
-                    if *set_flags {
-                        let r = cpu.exec_alu(ur_ir::AluOp::Orr, *width, 0, v, true);
-                        cpu.write_reg(*dst, *width, r);
-                    } else {
-                        cpu.write_reg(*dst, *width, v);
-                    }
-                }
-                IrOp::Alu { op: alu, width, dst, lhs, rhs, set_flags } => {
-                    let l = read_operand(cpu, *lhs);
-                    let r = read_operand(cpu, *rhs);
-                    let res = cpu.exec_alu(*alu, *width, l, r, *set_flags);
-                    if !matches!(alu, ur_ir::AluOp::Cmp | ur_ir::AluOp::Tst | ur_ir::AluOp::Teq) {
-                        cpu.write_reg(*dst, *width, res);
-                    }
-                }
-                IrOp::Load { dst, addr, width, signed } => {
-                    let a = cpu.read_reg(*addr);
-                    let raw = bus.read_mem(gi.addr, a, *width);
-                    tail_reads[*tr_pos] = TailRead {
-                        step: *steps,
-                        pc: gi.addr,
-                        addr: a,
-                        width: Some(*width),
-                        value: raw,
-                    };
-                    *tr_pos = (*tr_pos + 1) % tail_reads.len();
-                    if *tr_len < tail_reads.len() {
-                        *tr_len += 1;
-                    }
-                    let val = if *signed {
-                        let ext_w = if cpu.arch == Arch::Arm7Tdmi && *width == Width::W16 && (a & 1) != 0 {
-                            Width::W8
-                        } else {
-                            *width
-                        };
-                        sign_extend(raw, ext_w) as u64
-                    } else {
-                        raw
-                    };
-                    let write_w = if *signed {
-                        Width::W64
-                    } else if cpu.arch == Arch::Arm7Tdmi {
-                        Width::W32
-                    } else {
-                        *width
-                    };
-                    cpu.write_reg(*dst, write_w, val);
-                }
-                IrOp::Store { addr, src, width } => {
-                    let a = cpu.read_reg(*addr);
-                    let v = read_operand(cpu, *src);
-                    bus.write_mem(gi.addr, a, *width, v);
-                }
-                IrOp::CondGuard { cond, skip_ops } => {
-                    if !cpu.eval_cond(*cond) {
-                        idx = (idx + *skip_ops).min(slice.len());
-                    }
-                }
-                IrOp::Branch { cond, target, link, link_ret, exchange_thumb, push_ret_stack } => {
-                    if cpu.eval_cond(*cond) {
-                        if *link {
-                            cpu.write_reg(RegId::Guest(14), Width::W32, *link_ret);
-                        }
-                        if *push_ret_stack {
-                            let rsp = cpu.gpr[4].wrapping_sub(8);
-                            cpu.gpr[4] = rsp;
-                            bus.write_mem(gi.addr, rsp, Width::W64, *link_ret);
-                        }
-                        let mut next_pc = match target {
-                            BranchTarget::Imm(a) => *a,
-                            BranchTarget::Reg(r) => cpu.read_reg(*r),
-                        };
-                        if *exchange_thumb {
-                            cpu.thumb = (next_pc & 1) != 0;
-                            next_pc &= !1;
-                        }
-                        cpu.pc = next_pc;
-                        jumped = true;
-                        break;
-                    }
-                }
-                IrOp::Syscall { id_source, ret_addr } => {
-                    let id = match id_source {
-                        SyscallSource::Imm(v) => *v as u64,
-                        SyscallSource::Reg(r) => cpu.read_reg(*r),
-                    };
-                    bus.syscall(gi.addr, id, cpu, cfg.max_frames);
-                    cpu.pc = *ret_addr;
-                    jumped = true;
-                    break;
-                }
-                IrOp::ReadPsr { dst, spsr } => {
-                    let v = cpu.read_psr(*spsr) as u64;
-                    cpu.write_reg(*dst, Width::W32, v);
-                }
-                IrOp::WritePsr { spsr, field_mask, src } => {
-                    let v = read_operand(cpu, *src) as u32;
-                    cpu.write_psr(*spsr, *field_mask, v);
-                }
-                IrOp::Halt { reason } => {
-                    cpu.halted = true;
-                    cpu.halt_reason = Some(reason.clone());
-                    jumped = true;
-                    break;
-                }
-                IrOp::Unimplemented { addr, bytes, reason } => {
-                    *unimpl_ops += 1;
-                    bus.push_trap(ShimTrap {
-                        kind: TrapKind::UnimplementedOpcode,
-                        guest_pc: *addr,
-                        address_or_id: *addr,
-                        access: "decode".into(),
-                        value: None,
-                        symbol_hint: format!(
-                            "bytes={}",
-                            bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")
-                        ),
-                        suggested_rust_stub: format!(
-                            "// Add opcode decoder in ur-lifter for 0x{addr:x}: {reason}"
-                        ),
-                    });
-                    cpu.halted = true;
-                    cpu.halt_reason = Some(format!("unimplemented opcode at 0x{addr:x}: {reason}"));
-                    jumped = true;
-                    break;
-                }
-            }
-        }
+        jumped = exec_guest_insn_ops(
+            slice,
+            gi.addr,
+            cpu,
+            bus,
+            cfg.max_frames,
+            *steps,
+            unimpl_ops,
+            tail_reads,
+            tr_pos,
+            tr_len,
+        );
 
         if jumped || cpu.halted {
             break;
@@ -855,6 +731,159 @@ fn execute_block(
     if !jumped && !cpu.halted && !hit_step_limit {
         cpu.pc = block.end_addr;
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn exec_guest_insn_ops(
+    slice: &[IrOp],
+    insn_addr: u64,
+    cpu: &mut CpuState,
+    bus: &mut Bus<'_>,
+    max_frames: u32,
+    step_num: u64,
+    unimpl_ops: &mut usize,
+    tail_reads: &mut [TailRead; 128],
+    tr_pos: &mut usize,
+    tr_len: &mut usize,
+) -> bool {
+    let mut jumped = false;
+    let mut idx = 0usize;
+    while idx < slice.len() {
+        let op = &slice[idx];
+        idx += 1;
+        match op {
+            IrOp::MovImm { dst, width, val } => cpu.write_reg(*dst, *width, *val),
+            IrOp::MovReg { dst, width, src, set_flags } => {
+                let v = cpu.read_reg(*src);
+                if *set_flags {
+                    let r = cpu.exec_alu(ur_ir::AluOp::Orr, *width, 0, v, true);
+                    cpu.write_reg(*dst, *width, r);
+                } else {
+                    cpu.write_reg(*dst, *width, v);
+                }
+            }
+            IrOp::Alu { op: alu, width, dst, lhs, rhs, set_flags } => {
+                let l = read_operand(cpu, *lhs);
+                let r = read_operand(cpu, *rhs);
+                let res = cpu.exec_alu(*alu, *width, l, r, *set_flags);
+                if !matches!(alu, ur_ir::AluOp::Cmp | ur_ir::AluOp::Tst | ur_ir::AluOp::Teq) {
+                    cpu.write_reg(*dst, *width, res);
+                }
+            }
+            IrOp::Load { dst, addr, width, signed } => {
+                let a = cpu.read_reg(*addr);
+                let raw = bus.read_mem(insn_addr, a, *width);
+                tail_reads[*tr_pos] = TailRead {
+                    step: step_num,
+                    pc: insn_addr,
+                    addr: a,
+                    width: Some(*width),
+                    value: raw,
+                };
+                *tr_pos = (*tr_pos + 1) % tail_reads.len();
+                if *tr_len < tail_reads.len() {
+                    *tr_len += 1;
+                }
+                let val = if *signed {
+                    let ext_w = if cpu.arch == Arch::Arm7Tdmi && *width == Width::W16 && (a & 1) != 0 {
+                        Width::W8
+                    } else {
+                        *width
+                    };
+                    sign_extend(raw, ext_w) as u64
+                } else {
+                    raw
+                };
+                let write_w = if *signed {
+                    Width::W64
+                } else if cpu.arch == Arch::Arm7Tdmi {
+                    Width::W32
+                } else {
+                    *width
+                };
+                cpu.write_reg(*dst, write_w, val);
+            }
+            IrOp::Store { addr, src, width } => {
+                let a = cpu.read_reg(*addr);
+                let v = read_operand(cpu, *src);
+                bus.write_mem(insn_addr, a, *width, v);
+            }
+            IrOp::CondGuard { cond, skip_ops } => {
+                if !cpu.eval_cond(*cond) {
+                    idx = (idx + *skip_ops).min(slice.len());
+                }
+            }
+            IrOp::Branch { cond, target, link, link_ret, exchange_thumb, push_ret_stack } => {
+                if cpu.eval_cond(*cond) {
+                    if *link {
+                        cpu.write_reg(RegId::Guest(14), Width::W32, *link_ret);
+                    }
+                    if *push_ret_stack {
+                        let rsp = cpu.gpr[4].wrapping_sub(8);
+                        cpu.gpr[4] = rsp;
+                        bus.write_mem(insn_addr, rsp, Width::W64, *link_ret);
+                    }
+                    let mut next_pc = match target {
+                        BranchTarget::Imm(a) => *a,
+                        BranchTarget::Reg(r) => cpu.read_reg(*r),
+                    };
+                    if *exchange_thumb {
+                        cpu.thumb = (next_pc & 1) != 0;
+                        next_pc &= !1;
+                    }
+                    cpu.pc = next_pc;
+                    jumped = true;
+                    break;
+                }
+            }
+            IrOp::Syscall { id_source, ret_addr } => {
+                let id = match id_source {
+                    SyscallSource::Imm(v) => *v as u64,
+                    SyscallSource::Reg(r) => cpu.read_reg(*r),
+                };
+                bus.syscall(insn_addr, id, cpu, max_frames);
+                cpu.pc = *ret_addr;
+                jumped = true;
+                break;
+            }
+            IrOp::ReadPsr { dst, spsr } => {
+                let v = cpu.read_psr(*spsr) as u64;
+                cpu.write_reg(*dst, Width::W32, v);
+            }
+            IrOp::WritePsr { spsr, field_mask, src } => {
+                let v = read_operand(cpu, *src) as u32;
+                cpu.write_psr(*spsr, *field_mask, v);
+            }
+            IrOp::Halt { reason } => {
+                cpu.halted = true;
+                cpu.halt_reason = Some(reason.clone());
+                jumped = true;
+                break;
+            }
+            IrOp::Unimplemented { addr, bytes, reason } => {
+                *unimpl_ops += 1;
+                bus.push_trap(ShimTrap {
+                    kind: TrapKind::UnimplementedOpcode,
+                    guest_pc: *addr,
+                    address_or_id: *addr,
+                    access: "decode".into(),
+                    value: None,
+                    symbol_hint: format!(
+                        "bytes={}",
+                        bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")
+                    ),
+                    suggested_rust_stub: format!(
+                        "// Add opcode decoder in ur-lifter for 0x{addr:x}: {reason}"
+                    ),
+                });
+                cpu.halted = true;
+                cpu.halt_reason = Some(format!("unimplemented opcode at 0x{addr:x}: {reason}"));
+                jumped = true;
+                break;
+            }
+        }
+    }
+    jumped
 }
 
 fn read_operand(cpu: &CpuState, op: Operand) -> u64 {

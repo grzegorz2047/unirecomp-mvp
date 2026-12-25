@@ -28,6 +28,12 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install libmgba-dev for mGBA oracle verification (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libmgba-dev
+
       - name: Run workspace unit & integration tests
         run: cargo test --workspace
 

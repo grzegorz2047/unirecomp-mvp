@@ -1,0 +1,52 @@
+name: CI & Release Binaries
+
+on:
+  push:
+    branches: [ main, "feat/**" ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    name: Build & Test (${{ matrix.artifact }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: unirecomp-linux-x64
+            bin: unirecomp
+          - os: windows-latest
+            artifact: unirecomp-windows-x64
+            bin: unirecomp.exe
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run workspace unit & integration tests
+        run: cargo test --workspace
+
+      - name: Build release binary
+        run: cargo build --release --bin unirecomp
+
+      - name: Package binary and run selftest
+        shell: bash
+        run: |
+          mkdir -p dist/selftest_out dist/fixtures
+          cp "target/release/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
+          cp README.md ARCHITECTURE.md dist/
+          "./dist/${{ matrix.bin }}" selftest --out-dir dist/selftest_out --json > dist/selftest_report.json
+          "./dist/${{ matrix.bin }}" extract-fixtures dist/fixtures
+          cat dist/selftest_report.json
+
+      - name: Upload PC binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/
+          if-no-files-found: error

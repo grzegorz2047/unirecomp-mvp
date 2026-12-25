@@ -1,0 +1,7 @@
+{
+  "name": "UniRecomp Demo Folder Bundle",
+  "version": "0.1.0",
+  "entrypoint": "payload.elf",
+  "abi": "linux-sysv",
+  "description": "Clean-room folder bundle exercising directory detection, VFS mounting, and x86-64 UniIR lifting."
+}

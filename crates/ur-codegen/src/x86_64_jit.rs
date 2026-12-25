@@ -1045,6 +1045,19 @@ mod imp {
                         Width::W8 => {
                             a.code.extend_from_slice(&[0x48, 0x0F, 0xBE, 0xC0]); // movsx rax, al
                         }
+                        Width::W16 if arch == Arch::Arm7Tdmi => {
+                            // Odd-address LDRSH acts as LDRSB on ARM7TDMI (addr is still unmodified).
+                            a.load_cpu_u64(RBX, reg_offset(*addr));
+                            a.mov_ri64(R11, 1);
+                            a.and_r64(RBX, R11);
+                            a.test_r8_self(RBX);
+                            let jz_even = a.jz_placeholder();
+                            a.code.extend_from_slice(&[0x48, 0x0F, 0xBE, 0xC0]); // movsx rax, al
+                            let jmp_done = a.jmp_placeholder();
+                            a.patch_here(jz_even);
+                            a.code.extend_from_slice(&[0x48, 0x0F, 0xBF, 0xC0]); // movsx rax, ax
+                            a.patch_here(jmp_done);
+                        }
                         Width::W16 => {
                             a.code.extend_from_slice(&[0x48, 0x0F, 0xBF, 0xC0]); // movsx rax, ax
                         }
@@ -1055,7 +1068,8 @@ mod imp {
                     }
                     emit_write_reg(a, arch, *dst, Width::W64, RAX);
                 } else {
-                    emit_write_reg(a, arch, *dst, *width, RAX);
+                    let write_w = if arch == Arch::Arm7Tdmi { Width::W32 } else { *width };
+                    emit_write_reg(a, arch, *dst, write_w, RAX);
                 }
                 false
             }

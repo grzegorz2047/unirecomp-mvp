@@ -3,7 +3,8 @@ pub mod http;
 
 pub use bundle::{
     build_diagnostic_bundle, build_review_bundle, build_suite_index, sanitize_shareable_path,
-    CheckStatus, DiagnosticCheck, DiagnosticInput, ReviewBundle, SuiteEntrySummary,
+    CheckStatus, DiagnosticCheck, DiagnosticInput, ExternalCorrectness, ReviewBundle,
+    SuiteEntrySummary,
 };
 pub use http::request_local_ai_review;
 
@@ -68,6 +69,7 @@ mod tests {
             aot_error: None,
             framebuffer: fb.as_ref(),
             shareable: false,
+            correctness: None,
         });
         assert_eq!(b.overall_status, CheckStatus::Pass, "mode3 checks: {:?}", b.checks);
         assert!(b.json.get("framebuffer_ascii_24x8").and_then(|v| v.as_str()).is_some());
@@ -95,6 +97,7 @@ mod tests {
             aot_error: None,
             framebuffer: t_fb.as_ref(),
             shareable: false,
+            correctness: None,
         });
         assert_eq!(tb.overall_status, CheckStatus::Warn);
         assert!(tb.prompt_md.contains("UR_TEST_TRAP_1"));
@@ -116,6 +119,7 @@ mod tests {
             aot_error: None,
             framebuffer: p_fb.as_ref(),
             shareable: false,
+            correctness: None,
         });
         let jit_chk = pb.checks.iter().find(|c| c.name == "native_jit_parity").unwrap();
         assert_eq!(jit_chk.status, CheckStatus::Pass, "pkg jit parity detail: {}", jit_chk.detail);
@@ -142,6 +146,7 @@ mod tests {
             aot_error: None,
             framebuffer: None,
             shareable: false,
+            correctness: None,
         });
         assert_eq!(pe_b.overall_status, CheckStatus::Warn);
         assert!(pe_b.prompt_md.contains("PE/COFF"));
@@ -222,6 +227,7 @@ mod tests {
                 aot_error: None,
                 framebuffer: fb.as_ref(),
                 shareable: false,
+                correctness: None,
             });
             let jit_chk = bundle
                 .checks
@@ -323,6 +329,7 @@ mod tests {
             aot_error: None,
             framebuffer: fb.as_ref(),
             shareable: false,
+            correctness: None,
         });
         let interp_chk = bundle.checks.iter().find(|c| c.name == "interpreter_runtime").unwrap();
         assert_eq!(interp_chk.status, CheckStatus::Warn, "active gaps must prevent PASS");
@@ -391,6 +398,7 @@ mod tests {
             aot_error: None,
             framebuffer: fb.as_ref(),
             shareable: false,
+            correctness: None,
         });
         let ir_chk = bundle.checks.iter().find(|c| c.name == "static_ir_lifting").unwrap();
         assert_eq!(ir_chk.status, CheckStatus::Warn, "capped IR lift must not claim PASS: {}", ir_chk.detail);
@@ -446,9 +454,108 @@ mod tests {
             aot_error: None,
             framebuffer: fb.as_ref(),
             shareable: false,
+            correctness: None,
         });
         assert!(bundle.prompt_md.contains("czeka na wejście"));
         let jit_chk = bundle.checks.iter().find(|c| c.name == "native_jit_parity").unwrap();
         assert_eq!(jit_chk.status, CheckStatus::Pass);
+    }
+
+    #[test]
+    fn report_separates_parity_from_correctness_not_checked_and_supports_oracle() {
+        let mode3 = load_demo_mode3_gba().unwrap();
+        let (interp, fb) = run_target(&mode3, &RunConfig::default()).unwrap();
+        let (jit, _) = run_target_jit(&mode3, &RunConfig::default()).unwrap();
+
+        let b_unchecked = build_diagnostic_bundle(&DiagnosticInput {
+            target: &mode3,
+            ir: None,
+            interp_report: Some(&interp),
+            interp_error: None,
+            jit_report: Some(&jit),
+            jit_error: None,
+            aot_result: None,
+            aot_diff: None,
+            aot_error: None,
+            framebuffer: fb.as_ref(),
+            shareable: false,
+            correctness: None,
+        });
+        assert_eq!(
+            b_unchecked.json.get("parity_status").and_then(|v| v.as_str()),
+            Some("pass")
+        );
+        assert_eq!(
+            b_unchecked.json.get("correctness_status").and_then(|v| v.as_str()),
+            Some("not_checked")
+        );
+        let corr_chk = b_unchecked
+            .checks
+            .iter()
+            .find(|c| c.name == "external_correctness")
+            .unwrap();
+        assert_eq!(corr_chk.status, CheckStatus::NotChecked);
+        assert!(b_unchecked.prompt_md.contains("correctness: NOT CHECKED"));
+
+        let (idx_md, idx_json) = build_suite_index(
+            "0.5.0",
+            "linux",
+            "x86_64",
+            true,
+            "ok",
+            &[],
+            &[SuiteEntrySummary {
+                id: "demo_mode3".into(),
+                label: "demo_mode3.gba".into(),
+                target_kind: "gba-rom".into(),
+                overall_status: b_unchecked.overall_status,
+                report_rel_path: "demo_mode3/REPORT.md".into(),
+                bundle_rel_path: "demo_mode3/diagnostic_bundle.json".into(),
+                fb_rel_path: Some("demo_mode3/framebuffer.bmp".into()),
+                aot_c_rel_path: None,
+                checks: b_unchecked.checks.clone(),
+                steps: Some(interp.steps_executed),
+                traps: 0,
+                fb_sha: interp.framebuffer.clone().map(|f| f.sha256),
+            }],
+            false,
+        );
+        assert!(idx_md.contains("| Parity | Correctness |"));
+        assert!(idx_md.contains("NOT CHECKED"));
+        let entry0 = &idx_json.get("targets").and_then(|v| v.as_array()).unwrap()[0];
+        assert_eq!(entry0.get("parity_status").and_then(|v| v.as_str()), Some("pass"));
+        assert_eq!(entry0.get("correctness_status").and_then(|v| v.as_str()), Some("not_checked"));
+
+        let oracle = ExternalCorrectness {
+            status: CheckStatus::Pass,
+            oracle: Some("jsmolka/gba-tests".into()),
+            detail: "all tests passed".into(),
+        };
+        let b_checked = build_diagnostic_bundle(&DiagnosticInput {
+            target: &mode3,
+            ir: None,
+            interp_report: Some(&interp),
+            interp_error: None,
+            jit_report: Some(&jit),
+            jit_error: None,
+            aot_result: None,
+            aot_diff: None,
+            aot_error: None,
+            framebuffer: fb.as_ref(),
+            shareable: false,
+            correctness: Some(&oracle),
+        });
+        assert_eq!(
+            b_checked.json.get("correctness_status").and_then(|v| v.as_str()),
+            Some("pass")
+        );
+        assert_eq!(
+            b_checked
+                .json
+                .get("correctness")
+                .and_then(|v| v.get("oracle"))
+                .and_then(|v| v.as_str()),
+            Some("jsmolka/gba-tests")
+        );
     }
 }

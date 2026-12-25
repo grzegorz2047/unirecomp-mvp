@@ -91,6 +91,76 @@ fn apply_bldy(c: u16, layer_bit: u16, bldcnt: u16, evy: u16) -> u16 {
     (r & 0x1F) | ((g & 0x1F) << 5) | ((b & 0x1F) << 10)
 }
 
+fn blend_alpha(c1: u16, c2: u16, eva: u16, evb: u16) -> u16 {
+    let r = (((c1 & 0x1F) * eva + (c2 & 0x1F) * evb) / 16).min(31);
+    let g = ((((c1 >> 5) & 0x1F) * eva + ((c2 >> 5) & 0x1F) * evb) / 16).min(31);
+    let b = ((((c1 >> 10) & 0x1F) * eva + ((c2 >> 10) & 0x1F) * evb) / 16).min(31);
+    r | (g << 5) | (b << 10)
+}
+
+fn normalize_win_range(reg: u16, limit: u32) -> (u32, u32) {
+    let mut start = ((reg >> 8) & 0xFF) as u32;
+    let mut end = (reg & 0xFF) as u32;
+    if start > limit && start > end {
+        start = 0;
+    }
+    if end > limit {
+        end = limit;
+        if start > limit {
+            start = limit;
+        }
+    }
+    (start, end)
+}
+
+fn in_win_range(coord: u32, start: u32, end: u32) -> bool {
+    if start <= end {
+        coord >= start && coord < end
+    } else {
+        coord >= start || coord < end
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ObjPixel {
+    color: u16,
+    prio: u8,
+    semi_transparent: bool,
+}
+
+#[derive(Clone, Copy)]
+enum BgKind {
+    Regular,
+    Affine,
+    Mode3,
+    Mode4,
+}
+
+#[derive(Clone, Copy)]
+struct BgLayer {
+    idx: u8,
+    prio: u8,
+    kind: BgKind,
+    char_base: usize,
+    screen_base: usize,
+    is_8bpp: bool,
+    mosaic: bool,
+    wrap: bool,
+    w_px: u32,
+    h_px: u32,
+    hofs: u32,
+    vofs: u32,
+    size_tiles: usize,
+    size_px: i32,
+    pa: i32,
+    pb: i32,
+    pc: i32,
+    pd: i32,
+    ref_x: i32,
+    ref_y: i32,
+    page_off: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct IoReadStat {
     pub addr: u64,
@@ -681,8 +751,7 @@ impl GbaPlatform {
                 }
                 MmioStatus::Partial => {
                     let unsupported = (lane_val16 & lane_mask16) & !spec.supported_mask;
-                    let special_mode = (lane_off <= 1 && (lane_val16 & 7) == 5)
-                        || ((0x50..=0x51).contains(&lane_off) && ((lane_val16 >> 6) & 3) == 1);
+                    let special_mode = lane_off <= 1 && (lane_val16 & 7) == 5;
                     if unsupported != 0 || special_mode {
                         self.record_gap(
                             MmioStatus::Partial,
@@ -1640,7 +1709,7 @@ impl GbaPlatform {
         });
     }
 
-    /// Render the current 240x160 GBA framebuffer from VRAM (Forced Blank, Modes 0-4, OBJ, BLDY fade).
+    /// Render the current 240x160 GBA framebuffer (Forced Blank, Modes 0-4, OBJ, WIN0/WIN1/OBJWIN, Mosaic, Alpha Blend, BLDY fade).
     pub fn render_framebuffer(&self) -> Framebuffer {
         let dispcnt = u16::from_le_bytes([self.io[0], self.io[1]]);
         let mut fb = Framebuffer::new(240, 160);
@@ -1653,206 +1722,335 @@ impl GbaPlatform {
             }
             return fb;
         }
-        let bldcnt = u16::from_le_bytes([self.io[0x50], self.io[0x51]]);
-        let evy = ((self.io[0x54] & 0x1F) as u16).min(16);
+
         let mode = dispcnt & 0x7;
-        match mode {
-            0..=2 => self.render_tiled_mode(&mut fb, dispcnt, mode, bldcnt, evy),
-            4 => {
-                let page_off = if (dispcnt & 0x10) != 0 { 0xA000 } else { 0 };
-                for y in 0..160u32 {
-                    for x in 0..240u32 {
-                        let idx = self.vram[page_off + (y * 240 + x) as usize] as usize;
-                        let raw = u16::from_le_bytes([self.pal[idx * 2], self.pal[idx * 2 + 1]]);
-                        let p = apply_bldy(raw, 2, bldcnt, evy);
-                        let (r, g, b) = rgb555_to_rgb888(p);
-                        fb.set_pixel(x, y, r, g, b);
+        let bldcnt = u16::from_le_bytes([self.io[0x50], self.io[0x51]]);
+        let eff = (bldcnt >> 6) & 3;
+        let bldalpha = u16::from_le_bytes([self.io[0x52], self.io[0x53]]);
+        let eva = (bldalpha & 0x1F).min(16);
+        let evb = ((bldalpha >> 8) & 0x1F).min(16);
+        let evy = ((self.io[0x54] & 0x1F) as u16).min(16);
+
+        let mosaic_reg = u16::from_le_bytes([self.io[0x4C], self.io[0x4D]]);
+        let bg_mh = ((mosaic_reg & 0xF) as u32) + 1;
+        let bg_mv = (((mosaic_reg >> 4) & 0xF) as u32) + 1;
+        let obj_mh = (((mosaic_reg >> 8) & 0xF) as i32) + 1;
+        let obj_mv = (((mosaic_reg >> 12) & 0xF) as i32) + 1;
+
+        let win_enabled = (dispcnt & 0xE000) != 0;
+        let win0_on = (dispcnt & 0x2000) != 0;
+        let win1_on = (dispcnt & 0x4000) != 0;
+        let objwin_on = (dispcnt & 0x8000) != 0;
+        let (win0_x1, win0_x2) = normalize_win_range(u16::from_le_bytes([self.io[0x40], self.io[0x41]]), 240);
+        let (win1_x1, win1_x2) = normalize_win_range(u16::from_le_bytes([self.io[0x42], self.io[0x43]]), 240);
+        let (win0_y1, win0_y2) = normalize_win_range(u16::from_le_bytes([self.io[0x44], self.io[0x45]]), 160);
+        let (win1_y1, win1_y2) = normalize_win_range(u16::from_le_bytes([self.io[0x46], self.io[0x47]]), 160);
+        let win0_ctrl = self.io[0x48] & 0x3F;
+        let win1_ctrl = self.io[0x49] & 0x3F;
+        let winout_ctrl = self.io[0x4A] & 0x3F;
+        let objwin_ctrl = self.io[0x4B] & 0x3F;
+
+        let obj_enabled = (dispcnt & 0x1000) != 0;
+        let (obj_layer, objwin_mask) =
+            self.build_obj_layers(dispcnt, mode, objwin_on, obj_mh, obj_mv);
+        let bgs = self.collect_active_bgs(dispcnt, mode);
+        let backdrop = u16::from_le_bytes([self.pal[0], self.pal[1]]);
+
+        for y in 0..160u32 {
+            let y_in_win0 = win0_on && in_win_range(y, win0_y1, win0_y2);
+            let y_in_win1 = win1_on && in_win_range(y, win1_y1, win1_y2);
+            let bg_mos_y = y - (y % bg_mv);
+            let row_off = (y * 240) as usize;
+            for x in 0..240u32 {
+                let idx = row_off + x as usize;
+                let win_ctrl = if !win_enabled {
+                    0x3F
+                } else if y_in_win0 && in_win_range(x, win0_x1, win0_x2) {
+                    win0_ctrl
+                } else if y_in_win1 && in_win_range(x, win1_x1, win1_x2) {
+                    win1_ctrl
+                } else if objwin_on && !objwin_mask.is_empty() && objwin_mask[idx] {
+                    objwin_ctrl
+                } else {
+                    winout_ctrl
+                };
+                let win_sfx = (win_ctrl & 0x20) != 0;
+                let bg_mos_x = x - (x % bg_mh);
+
+                let mut has_top = false;
+                let mut top_layer: u16 = 5;
+                let mut top_color: u16 = backdrop;
+                let mut top_semi = false;
+                let mut has_bot = false;
+                let mut bot_layer: u16 = 5;
+                let mut bot_color: u16 = backdrop;
+
+                let obj_px = if obj_enabled && (win_ctrl & 0x10) != 0 && obj_layer[idx].prio < 4 {
+                    Some(obj_layer[idx])
+                } else {
+                    None
+                };
+
+                'prio: for prio in 0..4u8 {
+                    if let Some(opx) = obj_px {
+                        if opx.prio == prio {
+                            if !has_top {
+                                has_top = true;
+                                top_layer = 4;
+                                top_color = opx.color;
+                                top_semi = opx.semi_transparent;
+                            } else {
+                                has_bot = true;
+                                bot_layer = 4;
+                                bot_color = opx.color;
+                                break 'prio;
+                            }
+                        }
+                    }
+                    for bg in &bgs {
+                        if bg.prio != prio || (win_ctrl & (1 << bg.idx)) == 0 {
+                            continue;
+                        }
+                        let sx = if bg.mosaic { bg_mos_x } else { x };
+                        let sy = if bg.mosaic { bg_mos_y } else { y };
+                        if let Some(c) = self.sample_bg(bg, sx, sy) {
+                            if !has_top {
+                                has_top = true;
+                                top_layer = bg.idx as u16;
+                                top_color = c;
+                                top_semi = false;
+                            } else {
+                                has_bot = true;
+                                bot_layer = bg.idx as u16;
+                                bot_color = c;
+                                break 'prio;
+                            }
+                        }
                     }
                 }
-            }
-            _ => {
-                // Default / Mode 3 direct RGB555 bitmap
-                for y in 0..160u32 {
-                    for x in 0..240u32 {
-                        let off = ((y * 240 + x) * 2) as usize;
-                        let raw = u16::from_le_bytes([self.vram[off], self.vram[off + 1]]);
-                        let p = apply_bldy(raw, 2, bldcnt, evy);
-                        let (r, g, b) = rgb555_to_rgb888(p);
-                        fb.set_pixel(x, y, r, g, b);
-                    }
-                }
+                let _ = has_bot;
+
+                let t1 = (bldcnt & (1 << top_layer)) != 0;
+                let t2 = (bldcnt & (1 << (8 + bot_layer))) != 0;
+                let final_c = if top_layer == 4 && top_semi && t2 {
+                    blend_alpha(top_color, bot_color, eva, evb)
+                } else if win_sfx && eff == 1 && t1 && t2 {
+                    blend_alpha(top_color, bot_color, eva, evb)
+                } else if win_sfx && (eff == 2 || eff == 3) && t1 {
+                    apply_bldy(top_color, top_layer, bldcnt, evy)
+                } else {
+                    top_color
+                };
+                let (r, g, b) = rgb555_to_rgb888(final_c);
+                fb.set_pixel(x, y, r, g, b);
             }
         }
         fb
     }
 
-    fn render_tiled_mode(&self, fb: &mut Framebuffer, dispcnt: u16, mode: u16, bldcnt: u16, evy: u16) {
-        let backdrop_raw = u16::from_le_bytes([self.pal[0], self.pal[1]]);
-        let backdrop = apply_bldy(backdrop_raw, 5, bldcnt, evy);
-        let (br, bg_g, bb) = rgb555_to_rgb888(backdrop);
-        for y in 0..160u32 {
-            for x in 0..240u32 {
-                fb.set_pixel(x, y, br, bg_g, bb);
+    fn collect_active_bgs(&self, dispcnt: u16, mode: u16) -> Vec<BgLayer> {
+        let mut bgs = Vec::with_capacity(4);
+        let page_off = if (dispcnt & 0x10) != 0 { 0xA000 } else { 0 };
+        for bg in 0..4usize {
+            if (dispcnt & (1 << (8 + bg))) == 0 {
+                continue;
             }
+            let bgcnt_off = 0x08 + bg * 2;
+            let bgcnt = u16::from_le_bytes([self.io[bgcnt_off], self.io[bgcnt_off + 1]]);
+            let kind = match (mode, bg) {
+                (0, _) | (1, 0..=1) => BgKind::Regular,
+                (1, 2) | (2, 2..=3) => BgKind::Affine,
+                (3, 2) => BgKind::Mode3,
+                (4, 2) => BgKind::Mode4,
+                (5, 2) => BgKind::Mode3, // Mode 5 remains flagged Partial in DISPCNT
+                _ => continue,
+            };
+            let screen_size = (bgcnt >> 14) & 0x3;
+            let (w_px, h_px) = match screen_size {
+                1 => (512u32, 256u32),
+                2 => (256u32, 512u32),
+                3 => (512u32, 512u32),
+                _ => (256u32, 256u32),
+            };
+            let hofs_off = 0x10 + bg * 4;
+            let hofs = u16::from_le_bytes([self.io[hofs_off], self.io[hofs_off + 1]]) as u32;
+            let vofs = u16::from_le_bytes([self.io[hofs_off + 2], self.io[hofs_off + 3]]) as u32;
+            let size_tiles = 16usize << screen_size;
+            let (pa, pb, pc, pd, ref_x, ref_y) = if bg >= 2 {
+                let aff_off = 0x20 + (bg - 2) * 16;
+                let pa = i16::from_le_bytes([self.io[aff_off], self.io[aff_off + 1]]) as i32;
+                let pb = i16::from_le_bytes([self.io[aff_off + 2], self.io[aff_off + 3]]) as i32;
+                let pc = i16::from_le_bytes([self.io[aff_off + 4], self.io[aff_off + 5]]) as i32;
+                let pd = i16::from_le_bytes([self.io[aff_off + 6], self.io[aff_off + 7]]) as i32;
+                let raw_x = u32::from_le_bytes([
+                    self.io[aff_off + 8],
+                    self.io[aff_off + 9],
+                    self.io[aff_off + 10],
+                    self.io[aff_off + 11],
+                ]);
+                let raw_y = u32::from_le_bytes([
+                    self.io[aff_off + 12],
+                    self.io[aff_off + 13],
+                    self.io[aff_off + 14],
+                    self.io[aff_off + 15],
+                ]);
+                (pa, pb, pc, pd, ((raw_x << 4) as i32) >> 4, ((raw_y << 4) as i32) >> 4)
+            } else {
+                (0, 0, 0, 0, 0, 0)
+            };
+            bgs.push(BgLayer {
+                idx: bg as u8,
+                prio: (bgcnt & 0x3) as u8,
+                kind,
+                char_base: (((bgcnt >> 2) & 0x3) as usize) * 0x4000,
+                screen_base: (((bgcnt >> 8) & 0x1F) as usize) * 0x0800,
+                is_8bpp: (bgcnt & 0x0080) != 0,
+                mosaic: (bgcnt & 0x0040) != 0,
+                wrap: (bgcnt & 0x2000) != 0,
+                w_px,
+                h_px,
+                hofs,
+                vofs,
+                size_tiles,
+                size_px: (size_tiles * 8) as i32,
+                pa,
+                pb,
+                pc,
+                pd,
+                ref_x,
+                ref_y,
+                page_off,
+            });
         }
-
-        // Draw BG0..BG3 and OBJ from lowest priority (3) to highest (0).
-        for prio in (0..=3u16).rev() {
-            for bg in (0..4usize).rev() {
-                if (dispcnt & (1 << (8 + bg))) == 0 {
-                    continue;
-                }
-                let bgcnt_off = 0x08 + bg * 2;
-                let bgcnt = u16::from_le_bytes([self.io[bgcnt_off], self.io[bgcnt_off + 1]]);
-                if (bgcnt & 0x3) != prio {
-                    continue;
-                }
-                match (mode, bg) {
-                    (0, _) | (1, 0..=1) => self.render_regular_bg(fb, bg, bgcnt, bldcnt, evy),
-                    (1, 2) | (2, 2..=3) => self.render_affine_bg(fb, bg, bgcnt, bldcnt, evy),
-                    _ => {}
-                }
-            }
-            if (dispcnt & 0x1000) != 0 {
-                self.render_objs(fb, dispcnt, prio, bldcnt, evy);
-            }
-        }
+        bgs.sort_by_key(|b| (b.prio, b.idx));
+        bgs
     }
 
-    fn render_regular_bg(&self, fb: &mut Framebuffer, bg: usize, bgcnt: u16, bldcnt: u16, evy: u16) {
-        let char_base = (((bgcnt >> 2) & 0x3) as usize) * 0x4000;
-        let is_8bpp = (bgcnt & 0x0080) != 0;
-        let screen_base = (((bgcnt >> 8) & 0x1F) as usize) * 0x0800;
-        let screen_size = (bgcnt >> 14) & 0x3;
-        let (w_px, h_px) = match screen_size {
-            1 => (512u32, 256u32),
-            2 => (256u32, 512u32),
-            3 => (512u32, 512u32),
-            _ => (256u32, 256u32),
-        };
-        let hofs_off = 0x10 + bg * 4;
-        let hofs = u16::from_le_bytes([self.io[hofs_off], self.io[hofs_off + 1]]) as u32;
-        let vofs = u16::from_le_bytes([self.io[hofs_off + 2], self.io[hofs_off + 3]]) as u32;
-
-        for y in 0..160u32 {
-            let wy = (y + vofs) % h_px;
-            let ty_global = wy / 8;
-            let py = wy % 8;
-            for x in 0..240u32 {
-                let wx = (x + hofs) % w_px;
+    fn sample_bg(&self, bg: &BgLayer, x: u32, y: u32) -> Option<u16> {
+        match bg.kind {
+            BgKind::Mode3 => {
+                let off = ((y * 240 + x) * 2) as usize;
+                Some(u16::from_le_bytes([self.vram[off], self.vram[off + 1]]))
+            }
+            BgKind::Mode4 => {
+                let idx = self.vram[bg.page_off + (y * 240 + x) as usize] as usize;
+                if idx == 0 {
+                    None
+                } else {
+                    Some(u16::from_le_bytes([self.pal[idx * 2], self.pal[idx * 2 + 1]]))
+                }
+            }
+            BgKind::Regular => {
+                let wy = (y + bg.vofs) % bg.h_px;
+                let wx = (x + bg.hofs) % bg.w_px;
+                let ty_global = wy / 8;
                 let tx_global = wx / 8;
+                let py = wy % 8;
                 let px = wx % 8;
-
                 let mut block = 0usize;
                 if tx_global >= 32 {
                     block += 1;
                 }
                 if ty_global >= 32 {
-                    block += if w_px == 512 { 2 } else { 1 };
+                    block += if bg.w_px == 512 { 2 } else { 1 };
                 }
-                let tx = tx_global % 32;
-                let ty = ty_global % 32;
-                let entry_off = screen_base + block * 0x800 + ((ty * 32 + tx) as usize) * 2;
+                let entry_off =
+                    bg.screen_base + block * 0x800 + (((ty_global % 32) * 32 + (tx_global % 32)) as usize) * 2;
                 if entry_off + 1 >= self.vram.len() {
-                    continue;
+                    return None;
                 }
                 let entry = u16::from_le_bytes([self.vram[entry_off], self.vram[entry_off + 1]]);
                 let tile_idx = (entry & 0x03FF) as usize;
-                let hflip = (entry & 0x0400) != 0;
-                let vflip = (entry & 0x0800) != 0;
-                let pal_bank = ((entry >> 12) & 0xF) as usize;
-                let sx = if hflip { 7 - px } else { px } as usize;
-                let sy = if vflip { 7 - py } else { py } as usize;
-
-                let color_idx = if is_8bpp {
-                    let off = char_base + tile_idx * 64 + sy * 8 + sx;
-                    if off >= self.vram.len() { continue; }
+                let sx = if (entry & 0x0400) != 0 { 7 - px } else { px } as usize;
+                let sy = if (entry & 0x0800) != 0 { 7 - py } else { py } as usize;
+                let color_idx = if bg.is_8bpp {
+                    let off = bg.char_base + tile_idx * 64 + sy * 8 + sx;
+                    if off >= self.vram.len() {
+                        return None;
+                    }
                     self.vram[off] as usize
                 } else {
-                    let off = char_base + tile_idx * 32 + sy * 4 + (sx / 2);
-                    if off >= self.vram.len() { continue; }
+                    let pal_bank = ((entry >> 12) & 0xF) as usize;
+                    let off = bg.char_base + tile_idx * 32 + sy * 4 + (sx / 2);
+                    if off >= self.vram.len() {
+                        return None;
+                    }
                     let raw = self.vram[off];
                     let nib = if (sx & 1) == 0 { raw & 0xF } else { raw >> 4 } as usize;
                     if nib == 0 { 0 } else { pal_bank * 16 + nib }
                 };
                 if color_idx == 0 {
-                    continue;
+                    None
+                } else {
+                    Some(u16::from_le_bytes([self.pal[color_idx * 2], self.pal[color_idx * 2 + 1]]))
                 }
-                let raw_p = u16::from_le_bytes([self.pal[color_idx * 2], self.pal[color_idx * 2 + 1]]);
-                let p = apply_bldy(raw_p, bg as u16, bldcnt, evy);
-                let (r, g, b) = rgb555_to_rgb888(p);
-                fb.set_pixel(x, y, r, g, b);
             }
-        }
-    }
-
-    fn render_affine_bg(&self, fb: &mut Framebuffer, bg: usize, bgcnt: u16, bldcnt: u16, evy: u16) {
-        let char_base = (((bgcnt >> 2) & 0x3) as usize) * 0x4000;
-        let screen_base = (((bgcnt >> 8) & 0x1F) as usize) * 0x0800;
-        let wrap = (bgcnt & 0x2000) != 0;
-        let size_tiles = 16usize << ((bgcnt >> 14) & 0x3);
-        let size_px = (size_tiles * 8) as i32;
-        let aff_off = 0x20 + (bg - 2) * 16;
-        let pa = i16::from_le_bytes([self.io[aff_off], self.io[aff_off + 1]]) as i32;
-        let pb = i16::from_le_bytes([self.io[aff_off + 2], self.io[aff_off + 3]]) as i32;
-        let pc = i16::from_le_bytes([self.io[aff_off + 4], self.io[aff_off + 5]]) as i32;
-        let pd = i16::from_le_bytes([self.io[aff_off + 6], self.io[aff_off + 7]]) as i32;
-        let raw_x = u32::from_le_bytes([
-            self.io[aff_off + 8],
-            self.io[aff_off + 9],
-            self.io[aff_off + 10],
-            self.io[aff_off + 11],
-        ]);
-        let raw_y = u32::from_le_bytes([
-            self.io[aff_off + 12],
-            self.io[aff_off + 13],
-            self.io[aff_off + 14],
-            self.io[aff_off + 15],
-        ]);
-        let ref_x = ((raw_x << 4) as i32) >> 4;
-        let ref_y = ((raw_y << 4) as i32) >> 4;
-
-        for y in 0..160i32 {
-            for x in 0..240i32 {
-                let mut px = ref_x
-                    .wrapping_add(pa.wrapping_mul(x))
-                    .wrapping_add(pb.wrapping_mul(y))
+            BgKind::Affine => {
+                let xi = x as i32;
+                let yi = y as i32;
+                let mut px = bg
+                    .ref_x
+                    .wrapping_add(bg.pa.wrapping_mul(xi))
+                    .wrapping_add(bg.pb.wrapping_mul(yi))
                     >> 8;
-                let mut py = ref_y
-                    .wrapping_add(pc.wrapping_mul(x))
-                    .wrapping_add(pd.wrapping_mul(y))
+                let mut py = bg
+                    .ref_y
+                    .wrapping_add(bg.pc.wrapping_mul(xi))
+                    .wrapping_add(bg.pd.wrapping_mul(yi))
                     >> 8;
-                if wrap {
-                    px = px.rem_euclid(size_px);
-                    py = py.rem_euclid(size_px);
-                } else if px < 0 || py < 0 || px >= size_px || py >= size_px {
-                    continue;
+                if bg.wrap {
+                    px = px.rem_euclid(bg.size_px);
+                    py = py.rem_euclid(bg.size_px);
+                } else if px < 0 || py < 0 || px >= bg.size_px || py >= bg.size_px {
+                    return None;
                 }
-                let tile_off = screen_base + ((py as usize) / 8) * size_tiles + ((px as usize) / 8);
+                let tile_off = bg.screen_base + ((py as usize) / 8) * bg.size_tiles + ((px as usize) / 8);
                 if tile_off >= self.vram.len() {
-                    continue;
+                    return None;
                 }
                 let tile_idx = self.vram[tile_off] as usize;
-                let pix_off = char_base + tile_idx * 64 + ((py as usize) % 8) * 8 + ((px as usize) % 8);
+                let pix_off = bg.char_base + tile_idx * 64 + ((py as usize) % 8) * 8 + ((px as usize) % 8);
                 if pix_off >= self.vram.len() {
-                    continue;
+                    return None;
                 }
                 let color_idx = self.vram[pix_off] as usize;
                 if color_idx == 0 {
-                    continue;
+                    None
+                } else {
+                    Some(u16::from_le_bytes([self.pal[color_idx * 2], self.pal[color_idx * 2 + 1]]))
                 }
-                let raw_p = u16::from_le_bytes([self.pal[color_idx * 2], self.pal[color_idx * 2 + 1]]);
-                let p = apply_bldy(raw_p, bg as u16, bldcnt, evy);
-                let (r, g, b) = rgb555_to_rgb888(p);
-                fb.set_pixel(x as u32, y as u32, r, g, b);
             }
         }
     }
 
-    fn render_objs(&self, fb: &mut Framebuffer, dispcnt: u16, target_prio: u16, bldcnt: u16, evy: u16) {
+    fn build_obj_layers(
+        &self,
+        dispcnt: u16,
+        mode: u16,
+        objwin_on: bool,
+        obj_mh: i32,
+        obj_mv: i32,
+    ) -> (Vec<ObjPixel>, Vec<bool>) {
+        if (dispcnt & 0x1000) == 0 {
+            return (Vec::new(), Vec::new());
+        }
+        let mut obj_layer = vec![
+            ObjPixel {
+                color: 0,
+                prio: 0xFF,
+                semi_transparent: false,
+            };
+            240 * 160
+        ];
+        let mut objwin_mask = if objwin_on {
+            vec![false; 240 * 160]
+        } else {
+            Vec::new()
+        };
         let map_1d = (dispcnt & 0x0040) != 0;
         let obj_char_base = 0x10000usize;
-        for i in (0..128usize).rev() {
+
+        for i in 0..128usize {
             let base = i * 8;
             let attr0 = u16::from_le_bytes([self.oam[base], self.oam[base + 1]]);
             let attr1 = u16::from_le_bytes([self.oam[base + 2], self.oam[base + 3]]);
@@ -1860,9 +2058,13 @@ impl GbaPlatform {
             if ((attr0 >> 8) & 0x3) == 2 {
                 continue; // disabled sprite
             }
-            let prio = (attr2 >> 10) & 0x3;
-            if prio != target_prio {
+            let obj_mode = (attr0 >> 10) & 0x3;
+            if obj_mode == 3 || (obj_mode == 2 && objwin_mask.is_empty()) {
                 continue;
+            }
+            let base_tile = (attr2 & 0x03FF) as usize;
+            if mode >= 3 && base_tile < 512 {
+                continue; // bitmap modes restrict OBJ tiles to 512..1023
             }
             let shape = (attr0 >> 14) & 0x3;
             let size = (attr1 >> 14) & 0x3;
@@ -1872,30 +2074,49 @@ impl GbaPlatform {
                 (2, 0) => (8, 16), (2, 1) => (8, 32), (2, 2) => (16, 32), (2, 3) => (32, 64),
                 _ => continue,
             };
+            let is_mosaic = (attr0 & 0x1000) != 0;
             let is_8bpp = (attr0 & 0x2000) != 0;
-            let obj_y = (attr0 & 0xFF) as i32;
-            let obj_y = if obj_y >= 160 { obj_y - 256 } else { obj_y };
-            let obj_x = (attr1 & 0x1FF) as i32;
-            let obj_x = if obj_x >= 240 { obj_x - 512 } else { obj_x };
+            let raw_y = (attr0 & 0xFF) as i32;
+            let obj_y = if raw_y >= 160 { raw_y - 256 } else { raw_y };
+            let raw_x = (attr1 & 0x1FF) as i32;
+            let obj_x = if raw_x >= 240 { raw_x - 512 } else { raw_x };
             let hflip = (attr1 & 0x1000) != 0;
             let vflip = (attr1 & 0x2000) != 0;
-            let base_tile = (attr2 & 0x03FF) as usize;
+            let prio = ((attr2 >> 10) & 0x3) as u8;
             let pal_bank = ((attr2 >> 12) & 0xF) as usize;
             let tiles_per_row = sw / 8;
 
-            for py in 0..sh {
-                let dy = obj_y + py as i32;
-                if !(0..160).contains(&dy) {
-                    continue;
-                }
+            let y_min = obj_y.max(0);
+            let y_max = (obj_y + sh as i32 - 1).min(159);
+            let x_min = obj_x.max(0);
+            let x_max = (obj_x + sw as i32 - 1).min(239);
+            if y_min > y_max || x_min > x_max {
+                continue;
+            }
+
+            for dy in y_min..=y_max {
+                let sample_y = if is_mosaic && obj_mv > 1 {
+                    (dy - (dy % obj_mv)).clamp(y_min, y_max)
+                } else {
+                    dy
+                };
+                let py = (sample_y - obj_y) as usize;
                 let sy_all = if vflip { sh - 1 - py } else { py };
                 let ty = sy_all / 8;
                 let sy = sy_all % 8;
-                for px in 0..sw {
-                    let dx = obj_x + px as i32;
-                    if !(0..240).contains(&dx) {
+                let row_off = (dy as usize) * 240;
+
+                for dx in x_min..=x_max {
+                    let idx = row_off + dx as usize;
+                    if obj_mode != 2 && prio >= obj_layer[idx].prio {
                         continue;
                     }
+                    let sample_x = if is_mosaic && obj_mh > 1 {
+                        (dx - (dx % obj_mh)).clamp(x_min, x_max)
+                    } else {
+                        dx
+                    };
+                    let px = (sample_x - obj_x) as usize;
                     let sx_all = if hflip { sw - 1 - px } else { px };
                     let tx = sx_all / 8;
                     let sx = sx_all % 8;
@@ -1906,7 +2127,9 @@ impl GbaPlatform {
                             base_tile + ty * 32 + tx * 2
                         };
                         let off = obj_char_base + t * 32 + sy * 8 + sx;
-                        if off >= self.vram.len() { continue; }
+                        if off >= self.vram.len() {
+                            continue;
+                        }
                         let c = self.vram[off] as usize;
                         if c == 0 { 0 } else { 256 + c }
                     } else {
@@ -1916,7 +2139,9 @@ impl GbaPlatform {
                             base_tile + ty * 32 + tx
                         };
                         let off = obj_char_base + t * 32 + sy * 4 + (sx / 2);
-                        if off >= self.vram.len() { continue; }
+                        if off >= self.vram.len() {
+                            continue;
+                        }
                         let raw = self.vram[off];
                         let nib = if (sx & 1) == 0 { raw & 0xF } else { raw >> 4 } as usize;
                         if nib == 0 { 0 } else { 256 + pal_bank * 16 + nib }
@@ -1924,13 +2149,21 @@ impl GbaPlatform {
                     if color_idx == 0 {
                         continue;
                     }
-                    let raw_p = u16::from_le_bytes([self.pal[color_idx * 2], self.pal[color_idx * 2 + 1]]);
-                    let p = apply_bldy(raw_p, 4, bldcnt, evy);
-                    let (r, g, b) = rgb555_to_rgb888(p);
-                    fb.set_pixel(dx as u32, dy as u32, r, g, b);
+                    if obj_mode == 2 {
+                        objwin_mask[idx] = true;
+                    } else {
+                        let raw_p =
+                            u16::from_le_bytes([self.pal[color_idx * 2], self.pal[color_idx * 2 + 1]]);
+                        obj_layer[idx] = ObjPixel {
+                            color: raw_p,
+                            prio,
+                            semi_transparent: obj_mode == 1,
+                        };
+                    }
                 }
             }
         }
+        (obj_layer, objwin_mask)
     }
 }
 

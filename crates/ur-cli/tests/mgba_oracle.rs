@@ -6,12 +6,17 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
+use ur_codegen::{
+    recompile_target, run_target_jit, verify_aot_against_interpreter, RecompileBackend,
+    RecompileOptions,
+};
 use ur_core::fixtures::{DEMO_CRT0_THUMB_GBA, DEMO_MODE3_GBA};
+use ur_core::formats::detect::load_bytes;
 use ur_core::json::parse_json;
 use ur_runtime::{
     compare_checkpoint_frame, compare_checkpoint_pc, compare_step_by_step, probe_mgba_support,
-    GbaDebugSession, GdbRspOracle, LibMgbaOracle, MemoryWatch, RecordedJsonOracle,
-    RecordedOracleData, StepSnapshot,
+    run_target, GbaDebugSession, GdbRspOracle, LibMgbaOracle, MemoryWatch, RecordedJsonOracle,
+    RecordedOracleData, RunConfig, StepSnapshot,
 };
 
 fn unique_temp_dir(name: &str) -> PathBuf {
@@ -687,3 +692,272 @@ fn cli_compare_mgba_save_replay_and_diagnose_correctness() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+struct ArmAsm {
+    code: Vec<u32>,
+    lits: Vec<u32>,
+    fixups: Vec<(usize, u32, usize)>,
+}
+
+impl ArmAsm {
+    fn new() -> Self {
+        Self {
+            code: Vec::new(),
+            lits: Vec::new(),
+            fixups: Vec::new(),
+        }
+    }
+
+    fn ldr_lit(&mut self, rd: u32, val: u32) {
+        let li = self.lits.len();
+        self.lits.push(val);
+        self.fixups.push((self.code.len(), rd, li));
+        self.code.push(0);
+    }
+
+    fn bne_to(&mut self, target_idx: usize) {
+        let off = (target_idx as i32) - (self.code.len() as i32 + 2);
+        self.code.push(0x1A00_0000 | ((off as u32) & 0x00FF_FFFF));
+    }
+
+    fn write16(&mut self, addr: u32, val: u16) {
+        self.ldr_lit(0, addr);
+        self.ldr_lit(1, val as u32);
+        self.code.push(0xE1C0_10B0); // strh r1, [r0]
+    }
+
+    fn write32(&mut self, addr: u32, val: u32) {
+        self.ldr_lit(0, addr);
+        self.ldr_lit(1, val);
+        self.code.push(0xE580_1000); // str r1, [r0]
+    }
+
+    fn fill_words(&mut self, dst: u32, val: u32, count: u32) {
+        self.ldr_lit(0, dst);
+        self.ldr_lit(1, val);
+        self.ldr_lit(2, count);
+        let loop_idx = self.code.len();
+        self.code.push(0xE480_1004); // str r1, [r0], #4
+        self.code.push(0xE252_2001); // subs r2, r2, #1
+        self.bne_to(loop_idx);
+    }
+
+    fn fill_hwords(&mut self, dst: u32, val: u16, count: u32) {
+        self.ldr_lit(0, dst);
+        self.ldr_lit(1, val as u32);
+        self.ldr_lit(2, count);
+        let loop_idx = self.code.len();
+        self.code.push(0xE0C0_10B2); // strh r1, [r0], #2
+        self.code.push(0xE252_2001); // subs r2, r2, #1
+        self.bne_to(loop_idx);
+    }
+
+    fn fill_tilemap_rect(&mut self, base: u32, tile: u16, cols: u32, rows: u32) {
+        self.ldr_lit(0, base);
+        self.ldr_lit(1, tile as u32);
+        self.ldr_lit(2, rows);
+        let outer = self.code.len();
+        self.ldr_lit(3, cols);
+        let inner = self.code.len();
+        self.code.push(0xE0C0_10B2); // strh r1, [r0], #2
+        self.code.push(0xE253_3001); // subs r3, r3, #1
+        self.bne_to(inner);
+        let stride_skip = (32 - cols) * 2;
+        self.code.push(0xE280_0000 | stride_skip); // add r0, r0, #stride_skip
+        self.code.push(0xE252_2001); // subs r2, r2, #1
+        self.bne_to(outer);
+    }
+
+    fn finish_b_self(mut self, title: &[u8]) -> Vec<u8> {
+        self.code.push(0xEAFF_FFFE); // b .
+        let lit_base = self.code.len();
+        for (insn_idx, rd, li) in self.fixups {
+            let lit_idx = lit_base + li;
+            let off = ((lit_idx as i32) - (insn_idx as i32 + 2)) * 4;
+            assert!(off >= 0 && off < 4096, "literal pool offset {off} out of range");
+            self.code[insn_idx] = 0xE59F_0000 | (rd << 12) | (off as u32);
+        }
+        self.code.extend_from_slice(&self.lits);
+        let mut rom = gba_header(title);
+        for (i, w) in self.code.iter().enumerate() {
+            let off = 0xC0 + i * 4;
+            rom[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        rom
+    }
+}
+
+fn verify_ppu_rom_mgba_and_all_backends(name: &str, rom: Vec<u8>) {
+    // 1. Pixel-exact comparison against real mGBA 0.10.2 at frame 5
+    let mut oracle = LibMgbaOracle::spawn(&rom, None).expect("spawn libmgba for PPU test");
+    let rep = compare_checkpoint_frame(&rom, &mut oracle, 5, 500_000, &[], 0, 0)
+        .expect("checkpoint frame 5 comparison");
+    let fb_diff = rep.framebuffer_diff.as_ref().expect("expected framebuffer diff");
+    assert!(
+        rep.passed && fb_diff.exact_match && fb_diff.differing_pixels == 0 && fb_diff.max_channel_diff == 0,
+        "{name}: framebuffer mismatch vs real mGBA 0.10.2:\n{}",
+        rep.format_markdown()
+    );
+
+    // 2. Interpreter / Native x86-64 JIT / ISO C11 AOT framebuffer SHA-256 parity
+    let target = load_bytes(&format!("mem://{name}.gba"), &format!("{name}.gba"), "gba", rom)
+        .expect("load PPU test ROM");
+    let cfg = RunConfig {
+        max_steps: 90_000,
+        max_frames: 10,
+        ..RunConfig::default()
+    };
+    let (interp, interp_fb) = run_target(&target, &cfg).expect("interpreter PPU run");
+    let (jit, jit_fb) = run_target_jit(&target, &cfg).expect("JIT PPU run");
+    let interp_sha = interp_fb.expect("interp fb").sha256_hex();
+    let jit_sha = jit_fb.expect("jit fb").sha256_hex();
+    assert_eq!(interp.steps_executed, jit.steps_executed, "{name}: interp vs jit steps");
+    assert_eq!(interp_sha, jit_sha, "{name}: interp vs jit FB SHA-256");
+
+    let out_dir = unique_temp_dir(name);
+    let opts = RecompileOptions {
+        out_dir: out_dir.clone(),
+        build: true,
+        backend: RecompileBackend::C11,
+        trace_guided: true,
+        trace_max_steps: Some(cfg.max_steps),
+        trace_max_frames: Some(cfg.max_frames),
+        ..RecompileOptions::default()
+    };
+    let rec = recompile_target(&target, &opts).expect("AOT C11 PPU recompile");
+    let bin = rec.binary_path.as_deref().expect("AOT binary missing");
+    let diff = verify_aot_against_interpreter(&target, bin, &cfg).expect("AOT PPU verify");
+    let _ = fs::remove_dir_all(&out_dir);
+    assert!(
+        diff.passed && diff.fb_sha_match,
+        "{name}: AOT C11 mismatch vs interpreter: {:?}",
+        diff.mismatches
+    );
+}
+
+#[test]
+fn mgba_ppu_windows_win0_win1_objwin_and_wrap_match_real_mgba() {
+    if !require_libmgba() {
+        return;
+    }
+    let mut a = ArmAsm::new();
+    // Palette: backdrop=yellow, BG0=red, BG1=green, OBJ=blue
+    a.write16(0x0500_0000, 0x03FF);
+    a.write16(0x0500_0002, 0x0018);
+    a.write16(0x0500_0004, 0x0300);
+    a.write16(0x0500_0202, 0x6000);
+    // Solid 4bpp tiles
+    a.fill_words(0x0600_0020, 0x1111_1111, 8); // BG tile 1 = color 1
+    a.fill_words(0x0600_0040, 0x2222_2222, 8); // BG tile 2 = color 2
+    a.fill_hwords(0x0600_F000, 1, 1024); // BG0 screen base 30 = tile 1
+    a.fill_hwords(0x0600_F800, 2, 1024); // BG1 screen base 31 = tile 2
+    a.fill_words(0x0601_0020, 0x1111_1111, 8); // OBJ tile 1 (8x8)
+    a.fill_words(0x0601_0040, 0x1111_1111, 32); // OBJ tiles 2..5 (16x16 OBJWIN)
+    // BG0 prio 1 (sb 30), BG1 prio 0 (sb 31)
+    a.write16(0x0400_0008, 0x1E01);
+    a.write16(0x0400_000A, 0x1F00);
+    // OBJ #0: normal 8x8 at (24, 24), prio 0, tile 1
+    a.write16(0x0700_0000, 24);
+    a.write16(0x0700_0002, 24);
+    a.write16(0x0700_0004, 1);
+    // OBJ #1: OBJWIN 16x16 at (112, 48), mode=2 (0x0800), size=1 (0x4000), tile 2
+    a.write16(0x0700_0008, 48 | 0x0800);
+    a.write16(0x0700_000A, 112 | 0x4000);
+    a.write16(0x0700_000C, 2);
+    // Windows (WIN1H wraps x=200..40 and overlaps WIN0 at [16..40)x[60..80))
+    a.write16(0x0400_0040, (16 << 8) | 96); // WIN0H
+    a.write16(0x0400_0042, (200 << 8) | 40); // WIN1H
+    a.write16(0x0400_0044, (16 << 8) | 80); // WIN0V
+    a.write16(0x0400_0046, (60 << 8) | 140); // WIN1V
+    a.write16(0x0400_0048, 0x0211); // WININ: WIN0=BG0+OBJ, WIN1=BG1
+    a.write16(0x0400_004A, 0x0300); // WINOUT: out=none, OBJWIN=BG0+BG1
+    // DISPCNT: Mode 0 + 1D OBJ + BG0 + BG1 + OBJ + WIN0 + WIN1 + OBJWIN
+    a.write16(0x0400_0000, 0xF340);
+
+    let rom = a.finish_b_self(b"PPUWIN");
+    verify_ppu_rom_mgba_and_all_backends("ppu_windows", rom);
+}
+
+#[test]
+fn mgba_ppu_alpha_blending_and_semitransparent_obj_match_real_mgba() {
+    if !require_libmgba() {
+        return;
+    }
+    let mut a = ArmAsm::new();
+    // Even 5-bit channels so 5-bit GBA hardware math & mGBA 32-bit mColorMix5Bit agree exactly
+    a.write16(0x0500_0000, 0x4000); // backdrop = (0,0,16)
+    a.write16(0x0500_0002, 0x0018); // BG0 = (24,0,0)
+    a.write16(0x0500_0004, 0x0200); // BG1 = (0,16,0)
+    a.write16(0x0500_0202, 0x6000); // OBJ = (0,0,24)
+    a.fill_words(0x0600_0020, 0x1111_1111, 8);
+    a.fill_words(0x0600_0040, 0x2222_2222, 8);
+    // BG0 covers left half (x < 120), BG1 covers full screen
+    a.fill_tilemap_rect(0x0600_F000, 1, 15, 20);
+    a.fill_hwords(0x0600_F800, 2, 1024);
+    a.fill_words(0x0601_0040, 0x1111_1111, 32);
+    // BG0 prio 0 (sb 30), BG1 prio 1 (sb 31)
+    a.write16(0x0400_0008, 0x1E00);
+    a.write16(0x0400_000A, 0x1F01);
+    // Semi-transparent 16x16 OBJ at (128, 16) over BG1 inside WIN0 where SFX=0
+    a.write16(0x0700_0000, 16 | 0x0400);
+    a.write16(0x0700_0002, 128 | 0x4000);
+    a.write16(0x0700_0004, 2);
+    // BLDCNT: alpha (mode 1), t1=BG0 (NOT OBJ!), t2=BG1|BD
+    a.write16(0x0400_0050, 0x2241);
+    a.write16(0x0400_0052, 0x0808); // EVA=8, EVB=8
+    // WIN0 covers [80..160)x[0..80) with SFX=0; WINOUT enables SFX=1
+    a.write16(0x0400_0040, (80 << 8) | 160);
+    a.write16(0x0400_0044, (0 << 8) | 80);
+    a.write16(0x0400_0048, 0x0013); // WININ: BG0+BG1+OBJ, SFX=0
+    a.write16(0x0400_004A, 0x0033); // WINOUT: BG0+BG1+OBJ+SFX=1
+    // DISPCNT: Mode 0 + 1D OBJ + BG0 + BG1 + OBJ + WIN0
+    a.write16(0x0400_0000, 0x3340);
+
+    let rom = a.finish_b_self(b"PPUALPHA");
+    verify_ppu_rom_mgba_and_all_backends("ppu_alpha", rom);
+}
+
+#[test]
+fn mgba_ppu_mosaic_bg_and_obj_match_real_mgba() {
+    if !require_libmgba() {
+        return;
+    }
+    let mut a = ArmAsm::new();
+    // 4 distinct colors mirrored for BG and OBJ palettes
+    for &(off, col) in &[
+        (0x0000u32, 0x0000u16),
+        (0x0002, 0x001F),
+        (0x0004, 0x03E0),
+        (0x0006, 0x7C00),
+        (0x0008, 0x03FF),
+        (0x0202, 0x001F),
+        (0x0204, 0x03E0),
+        (0x0206, 0x7C00),
+        (0x0208, 0x03FF),
+    ] {
+        a.write16(0x0500_0000 + off, col);
+    }
+    // High-contrast 4bpp pattern tile (even rows: 1,2,3,4,1,2,3,4; odd rows: 2,3,4,1,2,3,4,1)
+    for r in 0..8u32 {
+        let pat = if (r & 1) == 0 { 0x4321_4321 } else { 0x1432_1432 };
+        a.write32(0x0600_0020 + r * 4, pat);
+        for t in 0..4u32 {
+            a.write32(0x0601_0040 + t * 32 + r * 4, pat);
+        }
+    }
+    a.fill_hwords(0x0600_F800, 1, 1024); // BG0 screen base 31 = tile 1
+    // BG0CNT: sb 31, mosaic enable (bit 6 = 0x0040)
+    a.write16(0x0400_0008, 0x1F40);
+    // OBJ #0: 16x16 mosaic sprite at (40, 32), mosaic bit 12 (0x1000), size=1 (0x4000)
+    a.write16(0x0700_0000, 32 | 0x1000);
+    a.write16(0x0700_0002, 40 | 0x4000);
+    a.write16(0x0700_0004, 2);
+    // MOSAIC: bg_h=2 (3px), bg_v=1 (2px), obj_h=3 (4px), obj_v=2 (3px)
+    a.write16(0x0400_004C, 0x2312);
+    // DISPCNT: Mode 0 + 1D OBJ + BG0 + OBJ
+    a.write16(0x0400_0000, 0x1140);
+
+    let rom = a.finish_b_self(b"PPUMOSAIC");
+    verify_ppu_rom_mgba_and_all_backends("ppu_mosaic", rom);
+}
+

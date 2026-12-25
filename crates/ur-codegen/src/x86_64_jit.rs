@@ -895,10 +895,16 @@ mod imp {
         let mut fell_through = true;
 
         for gi in &block.guest_insns {
-            // Check halted || steps >= max_steps
+            // Check halted first so a halting instruction's pc is preserved.
             a.load_cpu_u8(RAX, OFF_HALTED);
             a.test_r8_self(RAX);
             epilogue_jumps.push(a.jnz_placeholder());
+
+            // Canonical stop PC: point cpu.pc to this instruction before the
+            // max_steps check so hitting max_steps mid-block leaves cpu.pc at
+            // the next unexecuted instruction (matching Interpreter & AOT C11).
+            a.mov_ri64(RAX, gi.addr);
+            a.store_cpu_u64(OFF_PC, RAX);
 
             a.load_cpu_u64(RAX, OFF_STEPS);
             a.load_cpu_u64(RBX, OFF_MAX_STEPS);
@@ -908,8 +914,6 @@ mod imp {
             a.inc_r64(RAX);
             a.store_cpu_u64(OFF_STEPS, RAX);
             a.inc_r64(R15);
-            a.mov_ri64(RAX, gi.addr);
-            a.store_cpu_u64(OFF_PC, RAX);
 
             let ops = &block.ops[gi.ir_start..gi.ir_start + gi.ir_len];
             let mut idx = 0usize;

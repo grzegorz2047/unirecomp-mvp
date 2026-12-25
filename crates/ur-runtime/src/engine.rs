@@ -445,9 +445,15 @@ fn execute_block(
     tail_cap: usize,
 ) {
     let mut jumped = false;
+    let mut hit_step_limit = false;
 
     for gi in &block.guest_insns {
-        if cpu.halted || *steps >= cfg.max_steps {
+        if cpu.halted {
+            break;
+        }
+        if *steps >= cfg.max_steps {
+            cpu.pc = gi.addr;
+            hit_step_limit = true;
             break;
         }
         *steps += 1;
@@ -590,7 +596,7 @@ fn execute_block(
         }
     }
 
-    if !jumped && !cpu.halted {
+    if !jumped && !cpu.halted && !hit_step_limit {
         cpu.pc = block.end_addr;
     }
 }

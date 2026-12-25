@@ -164,4 +164,66 @@ mod tests {
         assert!(idx_md.contains("demo_mode3/REPORT.md"));
         assert_eq!(idx_json.get("overall_status").and_then(|v| v.as_str()), Some("pass"));
     }
+
+    #[test]
+    fn diagnose_key_wait_rom_jit_parity_passes_across_20_step_limits() {
+        let mut rom = vec![0u8; 4096];
+        rom[0..4].copy_from_slice(&0xEA00_002Eu32.to_le_bytes()); // b 0x0800_00C0
+        rom[0xA0..0xA9].copy_from_slice(b"URKEYWAIT");
+        rom[0xAC..0xB0].copy_from_slice(b"URT1");
+        rom[0xB0..0xB2].copy_from_slice(b"UR");
+        rom[0xB2] = 0x96;
+        let mut chk: u8 = 0;
+        for &b in &rom[0xA0..0xBD] {
+            chk = chk.wrapping_sub(b);
+        }
+        rom[0xBD] = chk.wrapping_sub(0x19);
+        for (i, w) in [
+            0xE3A0_0301u32,
+            0xE280_0E13,
+            0xE1D0_10B0,
+            0xE311_0001,
+            0x1AFF_FFFC,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let off = 0xC0 + i * 4;
+            rom[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let target = load_bytes("mem://key_wait.gba", "key_wait.gba", "gba", rom).unwrap();
+
+        for max_steps in 1u64..=20 {
+            let cfg = RunConfig {
+                max_steps,
+                max_frames: 2,
+                ..RunConfig::default()
+            };
+            let (interp, fb) = run_target(&target, &cfg).unwrap();
+            let (jit, _) = run_target_jit(&target, &cfg).unwrap();
+            let bundle = build_diagnostic_bundle(&DiagnosticInput {
+                target: &target,
+                ir: None,
+                interp_report: Some(&interp),
+                interp_error: None,
+                jit_report: Some(&jit),
+                jit_error: None,
+                aot_result: None,
+                aot_diff: None,
+                aot_error: None,
+                framebuffer: fb.as_ref(),
+            });
+            let jit_chk = bundle
+                .checks
+                .iter()
+                .find(|c| c.name == "native_jit_parity")
+                .unwrap();
+            assert_eq!(
+                jit_chk.status,
+                CheckStatus::Pass,
+                "native_jit_parity failed at max_steps={max_steps}: {}",
+                jit_chk.detail
+            );
+        }
+    }
 }

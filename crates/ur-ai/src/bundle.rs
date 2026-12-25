@@ -590,6 +590,7 @@ fn evaluate_jit_parity(
         );
     };
 
+    let steps_ok = i_rep.steps_executed == j_rep.steps_executed;
     let exit_ok = i_rep.exit_code == j_rep.exit_code;
     let stdout_ok = i_rep.stdout == j_rep.stdout;
     let i_sha = i_rep.framebuffer.as_ref().map(|f| f.sha256.as_str());
@@ -609,6 +610,12 @@ fn evaluate_jit_parity(
     let traps_ok = i_traps == j_traps;
 
     let mut reg_diffs = Vec::new();
+    if !steps_ok {
+        reg_diffs.push(format!(
+            "steps: interp={} vs jit={}",
+            i_rep.steps_executed, j_rep.steps_executed
+        ));
+    }
     for (name, iv) in &i_rep.final_regs {
         match j_rep.final_regs.iter().find(|(n, _)| n == name) {
             Some((_, jv)) if jv != iv => reg_diffs.push(format!("{name}: interp={iv} vs jit={jv}")),
@@ -616,13 +623,21 @@ fn evaluate_jit_parity(
             _ => {}
         }
     }
-    let regs_ok = reg_diffs.is_empty();
+    let regs_ok = i_rep.final_regs.iter().all(|(name, iv)| {
+        j_rep
+            .final_regs
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, jv)| jv == iv)
+            .unwrap_or(false)
+    });
 
-    let passed = exit_ok && stdout_ok && fb_ok && traps_ok && regs_ok;
+    let passed = steps_ok && exit_ok && stdout_ok && fb_ok && traps_ok && regs_ok;
     let status = if passed { CheckStatus::Pass } else { CheckStatus::Fail };
     let detail = if passed {
         format!(
-            "exit={} stdout={} fb_sha={} traps={} final_regs={} ({} regs)",
+            "steps={} exit={} stdout={} fb_sha={} traps={} final_regs={} ({} regs)",
+            steps_ok,
             exit_ok,
             stdout_ok,
             fb_ok,
@@ -632,12 +647,13 @@ fn evaluate_jit_parity(
         )
     } else {
         format!(
-            "MISMATCH exit={exit_ok} stdout={stdout_ok} fb_sha={fb_ok} traps={traps_ok} regs={regs_ok} diffs={reg_diffs:?}"
+            "MISMATCH steps={steps_ok} exit={exit_ok} stdout={stdout_ok} fb_sha={fb_ok} traps={traps_ok} regs={regs_ok} diffs={reg_diffs:?}"
         )
     };
 
     let json = JsonValue::obj(vec![
         ("passed", JsonValue::Bool(passed)),
+        ("steps_match", JsonValue::Bool(steps_ok)),
         ("exit_code_match", JsonValue::Bool(exit_ok)),
         ("stdout_match", JsonValue::Bool(stdout_ok)),
         ("fb_sha_match", JsonValue::Bool(fb_ok)),

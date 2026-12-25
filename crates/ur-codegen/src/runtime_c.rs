@@ -2106,6 +2106,7 @@ static inline void ur_print_report_json(
     printf("  \"abi\": \"%s\",\n", abi);
     printf("  \"steps_executed\": %llu,\n", (unsigned long long)steps);
     printf("  \"frames_rendered\": %u,\n", frames);
+    printf("  \"pc\": \"0x%llx\",\n", (unsigned long long)cpu->pc);
     if (cpu->has_exit_code) {
         printf("  \"exit_code\": %lld,\n", (long long)cpu->exit_code);
     } else {

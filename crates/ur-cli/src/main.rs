@@ -1,10 +1,13 @@
-//! Standalone CLI for UniRecomp MVP: inspect, lift, run, review, selftest, and extract-fixtures.
+//! Standalone CLI for UniRecomp MVP: inspect, lift, run, recompile, diagnose/review, selftest, and extract-fixtures.
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
-use ur_ai::{build_review_bundle, request_local_ai_review};
+use ur_ai::{
+    build_diagnostic_bundle, build_suite_index, request_local_ai_review, CheckStatus,
+    DiagnosticInput, SuiteEntrySummary,
+};
 use ur_codegen::{
     discover_all_compilers, jit_self_check, maybe_run_embedded_bundle, recompile_target,
     run_target_jit, verify_aot_against_interpreter, RecompileBackend, RecompileOptions,
@@ -13,7 +16,7 @@ use ur_core::fixtures::{
     extract_all_fixtures, load_demo_folder, load_demo_homebrew_pkg, load_demo_mode3_gba,
     load_demo_trap_gba,
 };
-use ur_core::formats::detect::load_target;
+use ur_core::formats::detect::{load_target, LoadedTarget};
 use ur_core::json::JsonValue;
 use ur_runtime::{lift_target_cfg, run_target, RunConfig};
 
@@ -55,7 +58,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         "lift" => cmd_lift(rest),
         "run" => cmd_run(rest),
         "recompile" => cmd_recompile(rest),
-        "review" => cmd_review(rest),
+        "diagnose" | "review" => cmd_diagnose(rest),
         "selftest" => cmd_selftest(rest),
         "extract-fixtures" => cmd_extract_fixtures(rest),
         other => Err(format!("unknown command '{other}'. Run `unirecomp --help` for usage.")),
@@ -64,7 +67,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "unirecomp {VERSION} — Universal multi-format lifting, UniIR AOT C11 / Native x86-64 JIT & local-AI review
+        "unirecomp {VERSION} — Universal multi-format lifting, UniIR AOT C11 / Native x86-64 JIT & local-AI diagnostics
 
 USAGE:
   unirecomp doctor [--json]
@@ -72,7 +75,9 @@ USAGE:
   unirecomp lift <path> [--max-insns N] [--format text|json]
   unirecomp run <path> [--jit] [--max-steps N] [--max-frames N] [--out-fb out.bmp] [--report report.json] [--trace N] [--strict] [--abi linux|orbis]
   unirecomp recompile <path> --out-dir <DIR> [--build] [--verify] [--backend auto|c11|jit] [--cc <COMPILER>] [--max-insns N] [--max-steps N] [--max-frames N] [--abi linux|orbis] [--json]
-  unirecomp review <path> [--out-bundle bundle.json] [--out-prompt prompt.md] [--endpoint URL --model MODEL [--api-key KEY] [--out-review review.md]]
+  unirecomp diagnose --all --out-dir <DIR> [--with-aot] [--cc <COMPILER>] [--max-insns N] [--max-steps N] [--max-frames N] [--json]
+  unirecomp diagnose <path> [--out-dir <DIR>] [--with-aot] [--cc <COMPILER>] [--max-insns N] [--max-steps N] [--max-frames N] [--abi linux|orbis] [--json]
+  unirecomp review <path> [alias for diagnose; also supports --out-bundle, --out-prompt, --endpoint, --model, --api-key, --out-review]
   unirecomp selftest [--out-dir DIR] [--json]
   unirecomp extract-fixtures <DIR>
 
@@ -405,41 +410,335 @@ fn cmd_recompile(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_review(args: &[String]) -> Result<(), String> {
-    let path = args.first().ok_or("review requires <path>")?;
-    let target = load_target(Path::new(path)).map_err(|e| e.to_string())?;
-    let ir = lift_target_cfg(&target, 120).ok();
-    let (report, _) = run_target(&target, &RunConfig::default())?;
-    let bundle = build_review_bundle(&target, ir.as_ref(), &report);
+struct DiagnoseOpts {
+    ir_max_insns: usize,
+    aot_max_insns: usize,
+    with_aot: bool,
+    cc: Option<String>,
+    run_cfg: RunConfig,
+    as_json: bool,
+}
 
-    if let Some(p) = parse_flag_value(args, "--out-bundle") {
-        write_text_file(Path::new(p), &bundle.json.to_json_pretty())?;
+struct DiagnosedTarget {
+    bundle: ur_ai::ReviewBundle,
+    steps: Option<u64>,
+    traps: usize,
+    fb_sha: Option<String>,
+    has_fb: bool,
+    has_aot_c: bool,
+}
+
+fn cmd_diagnose(args: &[String]) -> Result<(), String> {
+    let run_all = args.iter().any(|a| a == "--all");
+    let with_aot = args.iter().any(|a| a == "--with-aot");
+    let as_json = args.iter().any(|a| a == "--json");
+    let out_dir = parse_flag_value(args, "--out-dir").map(PathBuf::from);
+    let cc = parse_flag_value(args, "--cc").map(|s| s.to_string());
+    let user_max_insns = parse_flag_value(args, "--max-insns")
+        .map(|s| s.parse::<usize>().map_err(|e| format!("invalid --max-insns: {e}")))
+        .transpose()?;
+
+    let mut run_cfg = RunConfig::default();
+    if let Some(v) = parse_flag_value(args, "--max-steps") {
+        run_cfg.max_steps = v.parse().map_err(|e| format!("invalid --max-steps: {e}"))?;
+    }
+    if let Some(v) = parse_flag_value(args, "--max-frames") {
+        run_cfg.max_frames = v.parse().map_err(|e| format!("invalid --max-frames: {e}"))?;
+    }
+    if let Some(v) = parse_flag_value(args, "--trace") {
+        run_cfg.trace_limit = v.parse().map_err(|e| format!("invalid --trace: {e}"))?;
+    }
+    if let Some(v) = parse_flag_value(args, "--abi") {
+        run_cfg.abi_override = Some(v.to_string());
+    }
+
+    let opts = DiagnoseOpts {
+        ir_max_insns: user_max_insns.unwrap_or(200),
+        aot_max_insns: user_max_insns.unwrap_or(2000),
+        with_aot,
+        cc,
+        run_cfg,
+        as_json,
+    };
+
+    if run_all {
+        let out_dir = out_dir.ok_or("diagnose --all requires --out-dir <DIR>")?;
+        fs::create_dir_all(&out_dir)
+            .map_err(|e| format!("failed to create {}: {e}", out_dir.display()))?;
+
+        let jit_res = jit_self_check();
+        let jit_ok = jit_res.is_ok();
+        let jit_msg = match &jit_res {
+            Ok(m) => m.clone(),
+            Err(e) => e.clone(),
+        };
+        let compilers = discover_all_compilers();
+
+        let fixtures: Vec<(&str, &str, LoadedTarget)> = vec![
+            (
+                "demo_mode3",
+                "demo_mode3.gba",
+                load_demo_mode3_gba().map_err(|e| e.to_string())?,
+            ),
+            (
+                "demo_trap",
+                "demo_trap.gba",
+                load_demo_trap_gba().map_err(|e| e.to_string())?,
+            ),
+            (
+                "demo_homebrew",
+                "demo_homebrew.pkg",
+                load_demo_homebrew_pkg().map_err(|e| e.to_string())?,
+            ),
+            (
+                "demo_folder",
+                "demo_folder",
+                load_demo_folder().map_err(|e| e.to_string())?,
+            ),
+        ];
+
+        let mut entries = Vec::with_capacity(fixtures.len());
+        let mut any_fail = false;
+
+        for (id, label, target) in &fixtures {
+            let sub_dir = out_dir.join(id);
+            let res = diagnose_one_target(target, label, Some(&sub_dir), &opts)?;
+            if res.bundle.overall_status == CheckStatus::Fail {
+                any_fail = true;
+            }
+            entries.push(SuiteEntrySummary {
+                id: (*id).to_string(),
+                label: (*label).to_string(),
+                target_kind: target.kind.as_str().to_string(),
+                overall_status: res.bundle.overall_status,
+                report_rel_path: format!("{id}/REPORT.md"),
+                bundle_rel_path: format!("{id}/diagnostic_bundle.json"),
+                fb_rel_path: res.has_fb.then(|| format!("{id}/framebuffer.bmp")),
+                aot_c_rel_path: res.has_aot_c.then(|| format!("{id}/aot/recomp.c")),
+                checks: res.bundle.checks,
+                steps: res.steps,
+                traps: res.traps,
+                fb_sha: res.fb_sha,
+            });
+        }
+
+        let (index_md, index_json) = build_suite_index(
+            VERSION,
+            env::consts::OS,
+            env::consts::ARCH,
+            jit_ok,
+            &jit_msg,
+            &compilers,
+            &entries,
+        );
+        let index_path = out_dir.join("INDEX.md");
+        let summary_path = out_dir.join("summary.json");
+        write_text_file(&index_path, &index_md)?;
+        write_text_file(&summary_path, &index_json.to_json_pretty())?;
+
+        if opts.as_json {
+            println!("{}", index_json.to_json_pretty());
+        } else {
+            println!(
+                "UniRecomp {VERSION} diagnostic pack ({} / {})",
+                env::consts::OS,
+                env::consts::ARCH
+            );
+            for e in &entries {
+                let steps = e
+                    .steps
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| "n/a".into());
+                let sha = e
+                    .fb_sha
+                    .as_deref()
+                    .map(|s| if s.len() > 12 { &s[..12] } else { s })
+                    .unwrap_or("-");
+                println!(
+                    "  [{}] {:<18} kind={:<14} steps={:<7} traps={} fb={}",
+                    e.overall_status.as_str(),
+                    e.label,
+                    e.target_kind,
+                    steps,
+                    e.traps,
+                    sha
+                );
+            }
+            println!("Saved pack index -> {}", index_path.display());
+            println!("Open {} in your local AI session", index_path.display());
+        }
+
+        if any_fail {
+            return Err("one or more diagnostic targets reported FAIL".into());
+        }
+        return Ok(());
+    }
+
+    let path = args.first().ok_or("diagnose requires <path> or --all")?;
+    let target = load_target(Path::new(path)).map_err(|e| e.to_string())?;
+    let label = Path::new(path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(path);
+    let diag = diagnose_one_target(&target, label, out_dir.as_deref(), &opts)?;
+
+    let out_bundle = parse_flag_value(args, "--out-bundle");
+    let out_prompt = parse_flag_value(args, "--out-prompt");
+    let endpoint = parse_flag_value(args, "--endpoint");
+    let out_review = parse_flag_value(args, "--out-review");
+
+    if let Some(p) = out_bundle {
+        write_text_file(Path::new(p), &diag.bundle.json.to_json_pretty())?;
         println!("Saved review bundle -> {p}");
     }
-    if let Some(p) = parse_flag_value(args, "--out-prompt") {
-        write_text_file(Path::new(p), &bundle.prompt_md)?;
+    if let Some(p) = out_prompt {
+        write_text_file(Path::new(p), &diag.bundle.prompt_md)?;
         println!("Saved review prompt -> {p}");
     }
 
-    if let Some(endpoint) = parse_flag_value(args, "--endpoint") {
-        let model = parse_flag_value(args, "--model")
-            .ok_or("--endpoint requires --model <name>")?;
+    if let Some(endpoint_url) = endpoint {
+        let model =
+            parse_flag_value(args, "--model").ok_or("--endpoint requires --model <name>")?;
         let api_key = parse_flag_value(args, "--api-key");
-        println!("Querying local AI endpoint {endpoint} (model={model})...");
-        let response = request_local_ai_review(endpoint, model, api_key, &bundle.prompt_md)?;
-        if let Some(out_rev) = parse_flag_value(args, "--out-review") {
+        println!("Querying local AI endpoint {endpoint_url} (model={model})...");
+        let response =
+            request_local_ai_review(endpoint_url, model, api_key, &diag.bundle.prompt_md)?;
+        if let Some(out_rev) = out_review {
             write_text_file(Path::new(out_rev), &response)?;
             println!("Saved AI review -> {out_rev}");
+        } else if let Some(ref d) = out_dir {
+            let p = d.join("ai_review.md");
+            write_text_file(&p, &response)?;
+            println!("Saved AI review -> {}", p.display());
         } else {
             println!("\n--- AI Review Response ---\n{response}");
         }
-    } else if parse_flag_value(args, "--out-prompt").is_none()
-        && parse_flag_value(args, "--out-bundle").is_none()
-    {
-        print!("{}", bundle.prompt_md);
+        return Ok(());
+    }
+
+    if opts.as_json {
+        println!("{}", diag.bundle.json.to_json_pretty());
+    } else if out_dir.is_some() || out_bundle.is_some() || out_prompt.is_some() {
+        print_target_scorecard(label, &diag.bundle);
+        if let Some(ref d) = out_dir {
+            let rep = d.join("REPORT.md");
+            println!("Saved diagnostic report -> {}", rep.display());
+            println!("Open {} in your local AI session", rep.display());
+        }
+    } else {
+        print!("{}", diag.bundle.prompt_md);
     }
 
     Ok(())
+}
+
+fn diagnose_one_target(
+    target: &LoadedTarget,
+    label: &str,
+    out_dir: Option<&Path>,
+    opts: &DiagnoseOpts,
+) -> Result<DiagnosedTarget, String> {
+    let ir = lift_target_cfg(target, opts.ir_max_insns).ok();
+    let (interp_report, interp_error, fb) = match run_target(target, &opts.run_cfg) {
+        Ok((r, fb)) => (Some(r), None, fb),
+        Err(e) => (None, Some(e), None),
+    };
+    let (jit_report, jit_error) = if interp_report.is_some() {
+        match run_target_jit(target, &opts.run_cfg) {
+            Ok((r, _)) => (Some(r), None),
+            Err(e) => (None, Some(e)),
+        }
+    } else {
+        (None, None)
+    };
+
+    let mut aot_result = None;
+    let mut aot_diff = None;
+    let mut aot_error = None;
+    let mut temp_aot_dir: Option<PathBuf> = None;
+
+    if opts.with_aot && interp_report.is_some() {
+        let aot_dir = if let Some(d) = out_dir {
+            d.join("aot")
+        } else {
+            let safe: String = label
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                .collect();
+            let tmp = env::temp_dir().join(format!("unirecomp_diag_aot_{}_{safe}", process::id()));
+            temp_aot_dir = Some(tmp.clone());
+            tmp
+        };
+        let rec_opts = RecompileOptions {
+            out_dir: aot_dir,
+            max_insns: opts.aot_max_insns,
+            build: true,
+            backend: RecompileBackend::Auto,
+            cc: opts.cc.clone(),
+            abi_override: opts.run_cfg.abi_override.clone(),
+            ..RecompileOptions::default()
+        };
+        match recompile_target(target, &rec_opts) {
+            Ok(res) => {
+                if let Some(bin) = res.binary_path.as_deref() {
+                    match verify_aot_against_interpreter(target, bin, &opts.run_cfg) {
+                        Ok(diff) => aot_diff = Some(diff),
+                        Err(e) => aot_error = Some(e),
+                    }
+                }
+                aot_result = Some(res);
+            }
+            Err(e) => aot_error = Some(e),
+        }
+    }
+
+    let bundle = build_diagnostic_bundle(&DiagnosticInput {
+        target,
+        ir: ir.as_ref(),
+        interp_report: interp_report.as_ref(),
+        interp_error: interp_error.as_deref(),
+        jit_report: jit_report.as_ref(),
+        jit_error: jit_error.as_deref(),
+        aot_result: aot_result.as_ref(),
+        aot_diff: aot_diff.as_ref(),
+        aot_error: aot_error.as_deref(),
+        framebuffer: fb.as_ref(),
+    });
+
+    if let Some(d) = out_dir {
+        fs::create_dir_all(d).map_err(|e| format!("failed to create {}: {e}", d.display()))?;
+        write_text_file(&d.join("REPORT.md"), &bundle.prompt_md)?;
+        write_text_file(&d.join("diagnostic_bundle.json"), &bundle.json.to_json_pretty())?;
+        if let Some(ref prog) = ir {
+            write_text_file(&d.join("lifted_ir.txt"), &prog.format_text())?;
+        }
+        if let Some(ref img) = fb {
+            img.write_bmp(&d.join("framebuffer.bmp"))
+                .map_err(|e| format!("failed writing BMP: {e}"))?;
+        }
+    }
+
+    if let Some(tmp) = temp_aot_dir {
+        let _ = fs::remove_dir_all(tmp);
+    }
+
+    Ok(DiagnosedTarget {
+        steps: interp_report.as_ref().map(|r| r.steps_executed),
+        traps: interp_report.as_ref().map(|r| r.traps.len()).unwrap_or(0),
+        fb_sha: interp_report
+            .as_ref()
+            .and_then(|r| r.framebuffer.as_ref().map(|f| f.sha256.clone())),
+        has_fb: fb.is_some(),
+        has_aot_c: aot_result.is_some() && out_dir.is_some(),
+        bundle,
+    })
+}
+
+fn print_target_scorecard(label: &str, bundle: &ur_ai::ReviewBundle) {
+    println!("UniRecomp {VERSION} diagnostic: {label} [{}]", bundle.overall_status.as_str());
+    for c in &bundle.checks {
+        println!("  [{}] {:<20} — {}", c.status.as_str(), c.name, c.detail);
+    }
 }
 
 fn cmd_extract_fixtures(args: &[String]) -> Result<(), String> {

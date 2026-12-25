@@ -4,7 +4,7 @@ pub mod platform;
 pub mod trap;
 
 pub use engine::{lift_target_cfg, run_target, FramebufferSummary, RunConfig, RunReport, TraceEntry};
-pub use trap::{ShimTrap, TrapKind};
+pub use trap::{PlatformEvent, ShimTrap, TrapKind};
 
 #[cfg(test)]
 mod tests {

@@ -1,7 +1,8 @@
 //! Clean-room GBA platform memory bus, MMIO/DMA3/BIOS-HLE shims, and Mode 3/4 renderer.
 
 use crate::cpu::CpuState;
-use crate::trap::{gba_mmio_hint, gba_swi_hint, ShimTrap, TrapKind};
+use crate::trap::{gba_mmio_hint, gba_swi_hint, PlatformEvent, ShimTrap, TrapKind};
+use std::collections::BTreeMap;
 use ur_core::image::Framebuffer;
 use ur_ir::{RegId, Width};
 
@@ -25,6 +26,7 @@ pub struct GbaPlatform {
     pub vcount: u16,
     pub step_accum: u64,
     pub traps: Vec<ShimTrap>,
+    pub events: BTreeMap<(String, u64), PlatformEvent>,
 }
 
 impl GbaPlatform {
@@ -45,6 +47,28 @@ impl GbaPlatform {
             vcount: 0,
             step_accum: 0,
             traps: Vec::new(),
+            events: BTreeMap::new(),
+        }
+    }
+
+    fn record_event(&mut self, kind: &str, id: u64, name: &str, val: Option<u64>) {
+        let key = (kind.to_string(), id);
+        if let Some(ev) = self.events.get_mut(&key) {
+            ev.count += 1;
+            if val.is_some() {
+                ev.last_value = val;
+            }
+        } else {
+            self.events.insert(
+                key,
+                PlatformEvent {
+                    kind: kind.to_string(),
+                    address_or_id: id,
+                    name: name.to_string(),
+                    count: 1,
+                    last_value: val,
+                },
+            );
         }
     }
 
@@ -85,17 +109,18 @@ impl GbaPlatform {
 
     pub fn read_mem(&mut self, guest_pc: u64, addr: u64, width: Width) -> u64 {
         let a = addr & 0xFFFF_FFFF;
-        if (IO_BASE..IO_BASE + 0x400).contains(&a) {
-            let off = a - IO_BASE;
-            let known = matches!(off, 0x00..=0x07 | 0xD4..=0xDF | 0x130..=0x131);
-            if !known {
-                self.record_mmio_trap(guest_pc, a, "read", None);
-            }
+        let is_io = (IO_BASE..IO_BASE + 0x400).contains(&a);
+        let known_io = is_io && matches!(a - IO_BASE, 0x00..=0x07 | 0xD4..=0xDF | 0x130..=0x131);
+        if is_io && !known_io {
+            self.record_mmio_trap(guest_pc, a, "read", None);
         }
         let mut val = 0u64;
         for i in 0..width.bytes() {
             let b = self.read_byte_pure(a.wrapping_add(i as u64)).unwrap_or(0);
             val |= (b as u64) << (i * 8);
+        }
+        if known_io {
+            self.record_event("mmio_read", a, gba_mmio_hint(a), Some(val));
         }
         val
     }
@@ -107,7 +132,9 @@ impl GbaPlatform {
         if (IO_BASE..IO_BASE + 0x400).contains(&a) {
             let off = (a - IO_BASE) as usize;
             let known = matches!(off, 0x00..=0x07 | 0xD4..=0xDF | 0x130..=0x131);
-            if !known {
+            if known {
+                self.record_event("mmio_write", a, gba_mmio_hint(a), Some(val & width.mask()));
+            } else {
                 self.record_mmio_trap(guest_pc, a, "write", Some(val & width.mask()));
             }
             for i in 0..width.bytes() {
@@ -173,7 +200,8 @@ impl GbaPlatform {
     }
 
     pub fn handle_swi(&mut self, guest_pc: u64, swi_num: u32, cpu: &mut CpuState, max_frames: u32) {
-        match swi_num & 0xFF {
+        let masked = swi_num & 0xFF;
+        match masked {
             0x05 => {
                 // VBlankIntrWait
                 self.frames_presented = self.frames_presented.saturating_add(1);
@@ -181,6 +209,7 @@ impl GbaPlatform {
                 self.io[0x06] = 160;
                 self.io[0x07] = 0;
                 self.io[0x04] |= 0x01;
+                self.record_event("swi", 0x05, gba_swi_hint(0x05), Some(self.frames_presented as u64));
                 if self.frames_presented >= max_frames {
                     cpu.halted = true;
                     cpu.exit_code = Some(0);
@@ -198,12 +227,14 @@ impl GbaPlatform {
                     cpu.write_reg(RegId::Guest(1), Width::W32, r as u32 as u64);
                     cpu.write_reg(RegId::Guest(3), Width::W32, q.unsigned_abs() as u64);
                 }
+                self.record_event("swi", 0x06, gba_swi_hint(0x06), Some(cpu.gpr[0]));
             }
             0x08 => {
                 // Sqrt(r0) -> r0
                 let v = cpu.gpr[0] as u32;
                 let s = (v as f64).sqrt() as u32;
                 cpu.write_reg(RegId::Guest(0), Width::W32, s as u64);
+                self.record_event("swi", 0x08, gba_swi_hint(0x08), Some(s as u64));
             }
             0x0B | 0x0C => {
                 // CpuSet / CpuFastSet
@@ -223,6 +254,7 @@ impl GbaPlatform {
                     let val = if fixed { fill } else { self.read_mem(guest_pc, src + i * step, w) };
                     self.write_mem(guest_pc, dst + i * step, w, val);
                 }
+                self.record_event("swi", masked as u64, gba_swi_hint(masked), Some(count));
             }
             other => {
                 let hint = gba_swi_hint(other);

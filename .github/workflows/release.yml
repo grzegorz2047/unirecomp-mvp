@@ -70,6 +70,7 @@ jobs:
             "./${BUNDLE}/${BIN}" recompile "${BUNDLE}/fixtures/demo_homebrew.pkg" --out-dir "${RUNNER_TEMP}/msvc_pkg" --backend c11 --cc msvc --build --verify
           fi
 
+          "./${BUNDLE}/${BIN}" diagnose --all --out-dir "${BUNDLE}/build_diag"
           if [ "${EXT}" = "tar.gz" ]; then
             tar -czf "out/${BUNDLE}.tar.gz" "${BUNDLE}"
             (cd out && sha256sum "${BUNDLE}.tar.gz" > "checksum-${LABEL}.txt")

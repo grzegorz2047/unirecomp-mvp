@@ -10,13 +10,31 @@ Encrypted retail `.pkg` files are intentionally rejected with `EncryptedUnsuppor
 
 ## Quickstart (PC Binary)
 
-Download the prebuilt release archive from **GitHub Releases** (`unirecomp-v0.2.2-windows-x64.zip` or `unirecomp-v0.2.2-linux-x64.tar.gz`), or build from source:
+Download the prebuilt release archive from **GitHub Releases** (`unirecomp-v0.3.0-windows-x64.zip` or `unirecomp-v0.3.0-linux-x64.tar.gz`), or build from source:
 
 ```bash
 cargo build --release --bin unirecomp
 ```
 
-### 0. Check available backends & compilers (`v0.2.2`)
+### 0. Generate a Deep Diagnostic Pack for a Local AI Session (`v0.3.0`)
+```powershell
+.\unirecomp.exe diagnose --all --out-dir .\build_diag --with-aot
+```
+Then open `.\build_diag\INDEX.md` directly in your local AI session (no HTTP server required). The self-contained pack contains:
+- `INDEX.md` & `summary.json` — host `doctor` snapshot, master target scorecard, and ready-to-use local AI review instructions.
+- Per-target folders (`demo_mode3/`, `demo_trap/`, `demo_homebrew/`, `demo_folder/`) with:
+  - `REPORT.md` — 10-section diagnostic report (header sanity, static IR coverage & unsupported opcodes, exercised platform events, interpreter/JIT register & flag parity, AOT C11 parity, traps, tail trace, hot blocks, 4x4 RGB grid & 24x8 ASCII framebuffer preview).
+  - `diagnostic_bundle.json` (`unirecomp.diagnostic.v2`) — full machine-readable telemetry.
+  - `lifted_ir.txt` — static `UniIR` CFG dump.
+  - `framebuffer.bmp` — rendered image (for graphical targets).
+  - `aot/` — generated C11 source, runtime header, manifest, and native binary (with `--with-aot`).
+
+Single-target diagnostics also work on any file or folder (including graceful static-only reports for `.exe` PE/COFF headers):
+```powershell
+.\unirecomp.exe diagnose .\fixtures\demo_trap.gba --out-dir .\trap_diag --with-aot
+```
+
+### 1. Check available backends & compilers (`doctor`)
 ```powershell
 .\unirecomp.exe doctor
 ```
@@ -24,12 +42,12 @@ Checks:
 - Built-in **native x86-64 `W^X` JIT** (`VirtualAlloc`/`VirtualProtect` on Windows, `mmap`/`mprotect` on Linux).
 - C11 compilers both on `PATH` and **outside `PATH`**: bundled `tcc`, `zig cc`, MSYS2 (`ucrt64`/`mingw64`/`clang64`), MinGW, Strawberry, LLVM, Scoop, Chocolatey, WinGet packages, and **Visual Studio `cl.exe` via `vswhere.exe` + automatic `vcvars64.bat` `.cmd` wrapper** (works from plain PowerShell, even on non-`C:` drives like `D:\VS\BuildTools`).
 
-### 1. Run built-in offline self-test & dump rendered BMP frames
+### 2. Run built-in offline self-test & dump rendered BMP frames
 ```bash
 ./unirecomp selftest --out-dir ./out --json
 ```
 
-### 2. Recompile to a standalone executable & verify bit-for-bit (`v0.2.2`)
+### 3. Recompile to a standalone executable & verify bit-for-bit
 Works **out-of-the-box even without any C compiler installed** (`--backend auto` uses C11 if discovered, otherwise automatically builds a standalone native x86-64 JIT executable!):
 ```powershell
 .\unirecomp.exe recompile .\fixtures\demo_homebrew.pkg --out-dir .\moj_aot_pkg --build --verify
@@ -41,7 +59,7 @@ Works **out-of-the-box even without any C compiler installed** (`--backend auto`
 .\moj_aot_pkg\demo_homebrew_aot.exe --out-fb pkg_native.bmp --json
 ```
 
-### 3. Extract fixtures, inspect, lift to UniIR, and run (Interpreter or JIT)
+### 4. Extract fixtures, inspect, lift to UniIR, and run (Interpreter or JIT)
 ```bash
 ./unirecomp extract-fixtures ./fixtures_local
 ./unirecomp inspect ./fixtures_local/demo_homebrew.pkg --json
@@ -50,13 +68,14 @@ Works **out-of-the-box even without any C compiler installed** (`--backend auto`
 ./unirecomp run ./fixtures_local/demo_homebrew.pkg --out-fb pkg.bmp --report pkg_report.json
 ```
 
-### 4. Review with a Local AI Model (Ollama / LM Studio / llama.cpp)
+### 5. Legacy `review` alias (optional HTTP Ollama / LM Studio / llama.cpp endpoint)
+`review` remains an alias for `diagnose`:
 ```bash
 ./unirecomp review ./fixtures_local/demo_trap.gba \
   --out-bundle trap_bundle.json \
   --out-prompt trap_prompt.md
 
-# Direct local OpenAI-compatible / Ollama review (http://, zero TLS deps)
+# Optional direct local OpenAI-compatible / Ollama review (http://, zero TLS deps)
 ./unirecomp review ./fixtures_local/demo_trap.gba \
   --endpoint http://127.0.0.1:11434/v1/chat/completions \
   --model qwen2.5-coder:7b \
@@ -64,12 +83,12 @@ Works **out-of-the-box even without any C compiler installed** (`--backend auto`
 ```
 
 ## Workspace Layout
-- `crates/ur-core` — Zero-dependency SHA-256, JSON codec, RGB24/BMP/PPM framebuffer, VFS, `.gba`/`.sfo`/`.pkg`/`ELF64`/`PE` detectors, embedded fixtures.
+- `crates/ur-core` — Zero-dependency SHA-256, JSON codec, RGB24/BMP/PPM framebuffer (incl. 4x4 RGB grid & ASCII preview), VFS, `.gba`/`.sfo`/`.pkg`/`ELF64`/`PE` detectors, embedded fixtures.
 - `crates/ur-ir` — `UniIR` architecture-neutral IR types (`IrOp`, `IrBlock`, `IrProgram`), text & JSON formatters.
 - `crates/ur-lifter` — Real ARM7TDMI (ARMv4T + core Thumb) and x86-64 decoders lifting to `UniIR` + static CFG discovery.
-- `crates/ur-runtime` — Deterministic `UniIR` interpreter with block cache, canonical flags, `ShimTrap` hints, GBA bus/Mode 3/4 PPU/DMA3/BIOS-HLE, and POSIX/Orbis HLE platform.
+- `crates/ur-runtime` — Deterministic `UniIR` interpreter with block cache, canonical flags, `ShimTrap` & `PlatformEvent` telemetry, tail trace, hot blocks, GBA bus/Mode 3/4 PPU/DMA3/BIOS-HLE, and POSIX/Orbis HLE platform.
 - `crates/ur-codegen` — Dual native backends: portable ISO C11 AOT (`emit_c.rs`, `runtime_c.rs`), smart Windows/Unix compiler discovery (`driver.rs`), pure-Rust native x86-64 `W^X` JIT (`x86_64_jit.rs`), and zero-compiler standalone executable bundler (`bundle_exe.rs`).
-- `crates/ur-ai` — Review bundle/prompt generator and pure-Rust HTTP/1.1 client.
+- `crates/ur-ai` — Deep diagnostic pack engine (`unirecomp.diagnostic.v2`, `INDEX.md`, `REPORT.md`, `summary.json`) and optional pure-Rust HTTP/1.1 client.
 - `crates/ur-cli` — Single standalone `unirecomp` / `unirecomp.exe` binary.
 - `fixtures/` — Clean-room assembly sources, `build_fixtures.py`, and prebuilt legal test artifacts.
 

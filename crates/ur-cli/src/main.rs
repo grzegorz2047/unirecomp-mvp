@@ -1,0 +1,410 @@
+//! Standalone CLI for UniRecomp MVP: inspect, lift, run, review, selftest, and extract-fixtures.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process;
+use ur_ai::{build_review_bundle, request_local_ai_review};
+use ur_core::fixtures::{
+    extract_all_fixtures, load_demo_folder, load_demo_homebrew_pkg, load_demo_mode3_gba,
+    load_demo_trap_gba,
+};
+use ur_core::formats::detect::load_target;
+use ur_core::json::JsonValue;
+use ur_runtime::{lift_target_cfg, run_target, RunConfig};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if let Err(err) = dispatch(&args) {
+        eprintln!("error: {err}");
+        process::exit(1);
+    }
+}
+
+fn dispatch(args: &[String]) -> Result<(), String> {
+    let Some(cmd) = args.first().map(|s| s.as_str()) else {
+        print_help();
+        return Ok(());
+    };
+    let rest = &args[1..];
+    match cmd {
+        "-h" | "--help" | "help" => {
+            print_help();
+            Ok(())
+        }
+        "-V" | "--version" | "version" => {
+            println!("unirecomp {VERSION}");
+            Ok(())
+        }
+        "inspect" => cmd_inspect(rest),
+        "lift" => cmd_lift(rest),
+        "run" => cmd_run(rest),
+        "review" => cmd_review(rest),
+        "selftest" => cmd_selftest(rest),
+        "extract-fixtures" => cmd_extract_fixtures(rest),
+        other => Err(format!("unknown command '{other}'. Run `unirecomp --help` for usage.")),
+    }
+}
+
+fn print_help() {
+    println!(
+        "unirecomp {VERSION} — Universal multi-format lifting, UniIR runtime & local-AI review MVP
+
+USAGE:
+  unirecomp inspect <path> [--json]
+  unirecomp lift <path> [--max-insns N] [--format text|json]
+  unirecomp run <path> [--max-steps N] [--max-frames N] [--out-fb out.bmp] [--report report.json] [--trace N] [--strict] [--abi linux|orbis]
+  unirecomp review <path> [--out-bundle bundle.json] [--out-prompt prompt.md] [--endpoint URL --model MODEL [--api-key KEY] [--out-review review.md]]
+  unirecomp selftest [--out-dir DIR] [--json]
+  unirecomp extract-fixtures <DIR>
+
+SUPPORTED INPUTS:
+  .gba                 Clean-room / homebrew Game Boy Advance ROM (ARM7TDMI LLE + BIOS HLE)
+  .pkg                 Unencrypted PlayStation-style \\x7fCNT container (param.sfo + eboot.bin)
+  .elf                 Little-endian ELF64 x86-64 executable (Linux SysV or FreeBSD/Orbis ABI)
+  .exe                 Windows PE/COFF header inspection
+  <folder>             Directory bundle (auto-detects manifest.json, eboot.bin, *.elf, *.gba, *.pkg, *.exe)"
+    );
+}
+
+fn cmd_inspect(args: &[String]) -> Result<(), String> {
+    let path = args.first().ok_or("inspect requires <path>")?;
+    let as_json = args.iter().any(|a| a == "--json");
+    let target = load_target(Path::new(path)).map_err(|e| e.to_string())?;
+    if as_json {
+        println!("{}", target.to_json().to_json_pretty());
+        return Ok(());
+    }
+    println!("Source:     {}", target.source_path);
+    println!("Kind:       {}", target.kind.as_str());
+    println!("SHA-256:    {}", target.primary_sha256);
+    if let Some(ep) = &target.entrypoint_vfs_path {
+        println!("Entrypoint: {ep}");
+    }
+    if let Some(abi) = &target.abi_hint {
+        println!("ABI hint:   {abi}");
+    }
+    if let Some(g) = &target.gba {
+        println!(
+            "GBA:        title='{}' code='{}' maker='{}' fixed=0x{:02x} checksum_ok={} entry=0x{:08x} size={}",
+            g.title, g.game_code, g.maker_code, g.fixed_byte, g.checksum_valid, g.entry_branch_target, g.rom_size
+        );
+    }
+    if let Some(p) = &target.pkg {
+        println!(
+            "PKG:        content_id='{}' entries={} flags=0x{:08x}",
+            p.content_id, p.entry_count, p.content_flags
+        );
+        if let Some(sfo) = &p.sfo {
+            println!("param.sfo:");
+            for (k, v) in &sfo.entries {
+                println!("  {k} = {v:?}");
+            }
+        }
+    }
+    if let Some(e) = &target.elf {
+        println!(
+            "ELF64:      machine='{}' abi='{}' entry=0x{:x} segments={} sections={:?}",
+            e.machine_name(), e.os_abi_name(), e.entry_addr, e.segments.len(), e.section_names
+        );
+    }
+    if let Some(p) = &target.pe {
+        println!(
+            "PE/COFF:    machine='{}' pe32+={} entry_rva=0x{:x} base=0x{:x} sections={:?}",
+            p.machine_name(), p.is_pe32_plus, p.entry_rva, p.image_base, p.sections
+        );
+    }
+    println!("VFS ({} files):", target.vfs.len());
+    for (p, sz) in target.vfs.list() {
+        println!("  {p} ({sz} bytes)");
+    }
+    for n in &target.notes {
+        println!("Note: {n}");
+    }
+    Ok(())
+}
+
+fn cmd_lift(args: &[String]) -> Result<(), String> {
+    let path = args.first().ok_or("lift requires <path>")?;
+    let max_insns = parse_flag_value(args, "--max-insns")
+        .map(|s| s.parse::<usize>().map_err(|e| format!("invalid --max-insns: {e}")))
+        .transpose()?
+        .unwrap_or(120);
+    let format = parse_flag_value(args, "--format").unwrap_or("text");
+    let target = load_target(Path::new(path)).map_err(|e| e.to_string())?;
+    let program = lift_target_cfg(&target, max_insns)?;
+    if format.eq_ignore_ascii_case("json") {
+        println!("{}", program.to_json().to_json_pretty());
+    } else {
+        print!("{}", program.format_text());
+    }
+    Ok(())
+}
+
+fn cmd_run(args: &[String]) -> Result<(), String> {
+    let path = args.first().ok_or("run requires <path>")?;
+    let mut cfg = RunConfig::default();
+    if let Some(v) = parse_flag_value(args, "--max-steps") {
+        cfg.max_steps = v.parse().map_err(|e| format!("invalid --max-steps: {e}"))?;
+    }
+    if let Some(v) = parse_flag_value(args, "--max-frames") {
+        cfg.max_frames = v.parse().map_err(|e| format!("invalid --max-frames: {e}"))?;
+    }
+    if let Some(v) = parse_flag_value(args, "--trace") {
+        cfg.trace_limit = v.parse().map_err(|e| format!("invalid --trace: {e}"))?;
+    }
+    if let Some(v) = parse_flag_value(args, "--abi") {
+        cfg.abi_override = Some(v.to_string());
+    }
+    cfg.strict = args.iter().any(|a| a == "--strict");
+
+    let target = load_target(Path::new(path)).map_err(|e| e.to_string())?;
+    let (report, fb) = run_target(&target, &cfg)?;
+
+    if let Some(fb_path) = parse_flag_value(args, "--out-fb") {
+        if let Some(img) = &fb {
+            let p = Path::new(fb_path);
+            if p.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("ppm")).unwrap_or(false) {
+                img.write_ppm(p).map_err(|e| format!("failed writing PPM: {e}"))?;
+            } else {
+                img.write_bmp(p).map_err(|e| format!("failed writing BMP: {e}"))?;
+            }
+            println!("Saved framebuffer -> {}", p.display());
+        } else {
+            eprintln!("note: target did not render a framebuffer");
+        }
+    }
+
+    if let Some(rep_path) = parse_flag_value(args, "--report") {
+        write_text_file(Path::new(rep_path), &report.to_json().to_json_pretty())?;
+        println!("Saved run report -> {rep_path}");
+    }
+
+    println!("Kind: {} | Arch: {} | ABI: {}", report.target_kind, report.arch, report.abi);
+    println!(
+        "Steps: {} | Blocks: {} | Frames: {} | Exit: {:?} ({})",
+        report.steps_executed, report.blocks_lifted, report.frames_rendered, report.exit_code, report.halt_reason
+    );
+    if !report.stdout.is_empty() {
+        print!("Stdout:\n{}", report.stdout);
+        if !report.stdout.ends_with('\n') {
+            println!();
+        }
+    }
+    if let Some(fbs) = &report.framebuffer {
+        println!(
+            "Framebuffer: {}x{} | non_black={} | unique_colors={} | sha256={}",
+            fbs.width, fbs.height, fbs.non_black_pixels, fbs.unique_colors, fbs.sha256
+        );
+    }
+    if !report.traps.is_empty() {
+        println!("Traps ({}):", report.traps.len());
+        for t in &report.traps {
+            println!(
+                "  [{}] @0x{:x} target=0x{:x} ({}) — {}",
+                t.kind.as_str(),
+                t.guest_pc,
+                t.address_or_id,
+                t.access,
+                t.symbol_hint
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_review(args: &[String]) -> Result<(), String> {
+    let path = args.first().ok_or("review requires <path>")?;
+    let target = load_target(Path::new(path)).map_err(|e| e.to_string())?;
+    let ir = lift_target_cfg(&target, 120).ok();
+    let (report, _) = run_target(&target, &RunConfig::default())?;
+    let bundle = build_review_bundle(&target, ir.as_ref(), &report);
+
+    if let Some(p) = parse_flag_value(args, "--out-bundle") {
+        write_text_file(Path::new(p), &bundle.json.to_json_pretty())?;
+        println!("Saved review bundle -> {p}");
+    }
+    if let Some(p) = parse_flag_value(args, "--out-prompt") {
+        write_text_file(Path::new(p), &bundle.prompt_md)?;
+        println!("Saved review prompt -> {p}");
+    }
+
+    if let Some(endpoint) = parse_flag_value(args, "--endpoint") {
+        let model = parse_flag_value(args, "--model")
+            .ok_or("--endpoint requires --model <name>")?;
+        let api_key = parse_flag_value(args, "--api-key");
+        println!("Querying local AI endpoint {endpoint} (model={model})...");
+        let response = request_local_ai_review(endpoint, model, api_key, &bundle.prompt_md)?;
+        if let Some(out_rev) = parse_flag_value(args, "--out-review") {
+            write_text_file(Path::new(out_rev), &response)?;
+            println!("Saved AI review -> {out_rev}");
+        } else {
+            println!("\n--- AI Review Response ---\n{response}");
+        }
+    } else if parse_flag_value(args, "--out-prompt").is_none()
+        && parse_flag_value(args, "--out-bundle").is_none()
+    {
+        print!("{}", bundle.prompt_md);
+    }
+
+    Ok(())
+}
+
+fn cmd_extract_fixtures(args: &[String]) -> Result<(), String> {
+    let dir = args.first().ok_or("extract-fixtures requires <DIR>")?;
+    let written = extract_all_fixtures(Path::new(dir)).map_err(|e| e.to_string())?;
+    println!("Extracted {} clean-room fixture files:", written.len());
+    for p in written {
+        println!("  {p}");
+    }
+    Ok(())
+}
+
+fn cmd_selftest(args: &[String]) -> Result<(), String> {
+    let as_json = args.iter().any(|a| a == "--json");
+    let out_dir = parse_flag_value(args, "--out-dir").map(PathBuf::from);
+    if let Some(ref d) = out_dir {
+        fs::create_dir_all(d).map_err(|e| format!("failed to create {}: {e}", d.display()))?;
+    }
+
+    let mut checks = Vec::new();
+    let mut all_ok = true;
+
+    // 1. GBA Mode 3
+    let gba = load_demo_mode3_gba().map_err(|e| e.to_string())?;
+    let (rep1, fb1) = run_target(&gba, &RunConfig::default())?;
+    let fb1_ok = fb1
+        .as_ref()
+        .map(|f| f.width == 240 && f.height == 160 && f.non_black_pixel_count() > 30_000 && f.unique_color_count() > 50)
+        .unwrap_or(false);
+    let ok1 = gba.gba.as_ref().map(|h| h.checksum_valid).unwrap_or(false) && rep1.traps.is_empty() && fb1_ok;
+    if let (Some(ref d), Some(ref img)) = (&out_dir, &fb1) {
+        img.write_bmp(&d.join("demo_mode3.bmp")).map_err(|e| e.to_string())?;
+    }
+    all_ok &= ok1;
+    checks.push(check_entry(
+        "demo_mode3.gba",
+        ok1,
+        format!(
+            "steps={} frames={} traps={} fb_sha={}",
+            rep1.steps_executed,
+            rep1.frames_rendered,
+            rep1.traps.len(),
+            rep1.framebuffer.as_ref().map(|f| f.sha256.as_str()).unwrap_or("none")
+        ),
+    ));
+
+    // 2. GBA Trap demo
+    let trap_gba = load_demo_trap_gba().map_err(|e| e.to_string())?;
+    let (rep2, fb2) = run_target(&trap_gba, &RunConfig::default())?;
+    let has_sound = rep2.traps.iter().any(|t| t.address_or_id == 0x0400_0082);
+    let has_fifo = rep2.traps.iter().any(|t| t.address_or_id == 0x0400_00A0);
+    let has_swi = rep2.traps.iter().any(|t| t.address_or_id == 0x1F);
+    let ok2 = has_sound && has_fifo && has_swi;
+    if let (Some(ref d), Some(ref img)) = (&out_dir, &fb2) {
+        img.write_bmp(&d.join("demo_trap.bmp")).map_err(|e| e.to_string())?;
+    }
+    all_ok &= ok2;
+    checks.push(check_entry(
+        "demo_trap.gba",
+        ok2,
+        format!("traps={} soundcnt_h={has_sound} fifo_a={has_fifo} swi_1f={has_swi}", rep2.traps.len()),
+    ));
+
+    // 3. Unencrypted PKG (Orbis-ABI x86-64 eboot.bin)
+    let pkg = load_demo_homebrew_pkg().map_err(|e| e.to_string())?;
+    let title_ok = pkg
+        .pkg
+        .as_ref()
+        .and_then(|p| p.sfo.as_ref())
+        .and_then(|s| s.entries.get("TITLE_ID"))
+        .and_then(|v| v.as_str())
+        == Some("UNIR00001");
+    let (rep3, fb3) = run_target(&pkg, &RunConfig::default())?;
+    let has_sc532 = rep3.traps.iter().any(|t| t.address_or_id == 532);
+    let ok3 = title_ok
+        && rep3.exit_code == Some(0)
+        && rep3.stdout == "UniRecomp Orbis-HLE eboot online\n"
+        && fb3.is_some()
+        && has_sc532;
+    if let (Some(ref d), Some(ref img)) = (&out_dir, &fb3) {
+        img.write_bmp(&d.join("demo_homebrew.bmp")).map_err(|e| e.to_string())?;
+    }
+    all_ok &= ok3;
+    checks.push(check_entry(
+        "demo_homebrew.pkg",
+        ok3,
+        format!(
+            "title_ok={title_ok} exit={:?} syscall_532_trap={has_sc532} fb_sha={}",
+            rep3.exit_code,
+            rep3.framebuffer.as_ref().map(|f| f.sha256.as_str()).unwrap_or("none")
+        ),
+    ));
+
+    // 4. Folder bundle (Linux SysV ELF)
+    let folder = load_demo_folder().map_err(|e| e.to_string())?;
+    let (rep4, _) = run_target(&folder, &RunConfig::default())?;
+    let ok4 = rep4.exit_code == Some(0)
+        && rep4.stdout == "UniRecomp Linux-ELF folder payload OK\n"
+        && rep4.traps.is_empty();
+    all_ok &= ok4;
+    checks.push(check_entry(
+        "demo_folder",
+        ok4,
+        format!("exit={:?} traps={} stdout={:?}", rep4.exit_code, rep4.traps.len(), rep4.stdout.trim()),
+    ));
+
+    if as_json {
+        let out = JsonValue::obj(vec![
+            ("version", JsonValue::String(VERSION.to_string())),
+            ("all_passed", JsonValue::Bool(all_ok)),
+            ("checks", JsonValue::Array(checks)),
+        ]);
+        println!("{}", out.to_json_pretty());
+    } else {
+        println!("UniRecomp {VERSION} selftest:");
+        for c in &checks {
+            let name = c.get("name").and_then(|x| x.as_str()).unwrap_or("");
+            let pass = c.get("passed").and_then(|x| x.as_bool()).unwrap_or(false);
+            let detail = c.get("detail").and_then(|x| x.as_str()).unwrap_or("");
+            println!("  [{}] {name} — {detail}", if pass { "PASS" } else { "FAIL" });
+        }
+    }
+
+    if !all_ok {
+        return Err("one or more selftest checks failed".into());
+    }
+    Ok(())
+}
+
+fn check_entry(name: &str, passed: bool, detail: String) -> JsonValue {
+    JsonValue::obj(vec![
+        ("name", JsonValue::String(name.to_string())),
+        ("passed", JsonValue::Bool(passed)),
+        ("detail", JsonValue::String(detail)),
+    ])
+}
+
+fn parse_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    let mut iter = args.iter();
+    while let Some(a) = iter.next() {
+        if a == flag {
+            return iter.next().map(|s| s.as_str());
+        }
+        if let Some(rest) = a.strip_prefix(&format!("{flag}=")) {
+            return Some(rest);
+        }
+    }
+    None
+}
+
+fn write_text_file(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+    }
+    fs::write(path, content).map_err(|e| format!("{}: {e}", path.display()))
+}

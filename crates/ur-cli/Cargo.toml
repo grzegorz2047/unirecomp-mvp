@@ -1,0 +1,15 @@
+[package]
+name = "unirecomp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "unirecomp"
+path = "src/main.rs"
+
+[dependencies]
+ur-core = { path = "../ur-core" }
+ur-ir = { path = "../ur-ir" }
+ur-runtime = { path = "../ur-runtime" }
+ur-ai = { path = "../ur-ai" }

@@ -1,0 +1,8 @@
+[package]
+name = "ur-lifter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ur-ir = { path = "../ur-ir" }

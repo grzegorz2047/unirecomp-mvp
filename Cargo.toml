@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ur-core",
+    "crates/ur-ir",
+    "crates/ur-lifter",
+    "crates/ur-runtime",
+    "crates/ur-ai",
+    "crates/ur-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"

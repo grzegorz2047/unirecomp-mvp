@@ -1,0 +1,10 @@
+[package]
+name = "ur-ai"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ur-core = { path = "../ur-core" }
+ur-ir = { path = "../ur-ir" }
+ur-runtime = { path = "../ur-runtime" }

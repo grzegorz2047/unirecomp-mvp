@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 use ur_ai::{
     build_diagnostic_bundle, build_suite_index, request_local_ai_review, CheckStatus,
-    DiagnosticInput, SuiteEntrySummary,
+    DiagnosticInput, ExternalCorrectness, SuiteEntrySummary,
 };
 use ur_codegen::{
     discover_all_compilers, jit_self_check, maybe_run_embedded_bundle, merge_ir_programs,
@@ -19,7 +19,12 @@ use ur_core::fixtures::{
 };
 use ur_core::formats::detect::{load_target, LoadedTarget};
 use ur_core::json::JsonValue;
-use ur_runtime::{lift_target_cfg, run_target, run_target_with_trace, RunConfig};
+use ur_runtime::{
+    compare_checkpoint_frame, compare_checkpoint_pc, compare_step_by_step, lift_target_cfg,
+    parse_hex_u32, probe_mgba_support, render_diff_framebuffer, run_target, run_target_with_trace,
+    GdbRspOracle, LibMgbaOracle, MemoryWatch, OracleBackend, RecordedJsonOracle,
+    RecordedOracleData, RunConfig,
+};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -60,6 +65,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         "run" => cmd_run(rest),
         "recompile" => cmd_recompile(rest),
         "diagnose" | "review" => cmd_diagnose(rest),
+        "compare-mgba" => cmd_compare_mgba(rest),
         "selftest" => cmd_selftest(rest),
         "extract-fixtures" => cmd_extract_fixtures(rest),
         other => Err(format!("unknown command '{other}'. Run `unirecomp --help` for usage.")),
@@ -76,8 +82,9 @@ USAGE:
   unirecomp lift <path> [--max-insns N] [--format text|json]
   unirecomp run <path> [--jit] [--max-steps N] [--max-frames N] [--out-fb out.bmp] [--report report.json] [--trace N] [--strict] [--enable-test-traps] [--abi linux|orbis]
   unirecomp recompile <path> --out-dir <DIR> [--build] [--verify] [--trace-guided] [--trace-steps N] [--backend auto|c11|jit] [--cc <COMPILER>] [--max-insns N] [--max-steps N] [--max-frames N] [--enable-test-traps] [--abi linux|orbis] [--json]
+  unirecomp compare-mgba <rom.gba> [--steps N | --checkpoint-pc 0xADDR [--hit N] [--watch-only] [--compare-fb] | --checkpoint-frame N] [--watch 0xADDR:LEN] [--no-full-ram] [--max-steps N] [--max-pixel-diff N] [--max-channel-diff N] [--backend auto|libmgba|gdb|json] [--mgba-bridge PATH] [--gdb HOST:PORT] [--mgba-bin PATH] [--oracle-json PATH] [--oracle-fb PATH] [--save-oracle PATH] [--out-dir DIR] [--json]
   unirecomp diagnose --all --out-dir <DIR> [--with-aot] [--shareable] [--trace-steps N] [--cc <COMPILER>] [--max-insns N] [--max-steps N] [--max-frames N] [--enable-test-traps] [--json]
-  unirecomp diagnose <path> [--out-dir <DIR>] [--with-aot] [--shareable] [--trace-steps N] [--cc <COMPILER>] [--max-insns N] [--max-steps N] [--max-frames N] [--enable-test-traps] [--abi linux|orbis] [--json]
+  unirecomp diagnose <path> [--out-dir <DIR>] [--with-aot] [--shareable] [--trace-steps N] [--cc <COMPILER>] [--max-insns N] [--max-steps N] [--max-frames N] [--enable-test-traps] [--abi linux|orbis] [--mgba-steps N | --mgba-checkpoint-pc 0xADDR | --mgba-checkpoint-frame N] [--mgba-backend auto|libmgba|gdb|json] [--mgba-bridge PATH] [--gdb HOST:PORT] [--oracle-json PATH] [--oracle-fb PATH] [--json]
   unirecomp review <path> [alias for diagnose; also supports --out-bundle, --out-prompt, --endpoint, --model, --api-key, --out-review]
   unirecomp selftest [--out-dir DIR] [--json]
   unirecomp extract-fixtures <DIR>
@@ -101,6 +108,7 @@ fn cmd_doctor(args: &[String]) -> Result<(), String> {
         Err(e) => e.clone(),
     };
     let compilers = discover_all_compilers();
+    let mgba = probe_mgba_support();
     let default_backend = if !compilers.is_empty() {
         "c11"
     } else if jit_ok {
@@ -121,6 +129,25 @@ fn cmd_doctor(args: &[String]) -> Result<(), String> {
                 JsonValue::Array(compilers.iter().map(|c| c.to_json()).collect()),
             ),
             ("default_backend", JsonValue::String(default_backend.to_string())),
+            (
+                "mgba_oracle",
+                JsonValue::obj(vec![
+                    ("available", JsonValue::Bool(mgba.available)),
+                    (
+                        "libmgba_bridge",
+                        mgba.libmgba_bridge
+                            .map(JsonValue::String)
+                            .unwrap_or(JsonValue::Null),
+                    ),
+                    (
+                        "mgba_sdl_bin",
+                        mgba.mgba_sdl_bin
+                            .map(JsonValue::String)
+                            .unwrap_or(JsonValue::Null),
+                    ),
+                    ("detail", JsonValue::String(mgba.detail)),
+                ]),
+            ),
         ]);
         println!("{}", obj.to_json_pretty());
     } else {
@@ -137,6 +164,11 @@ fn cmd_doctor(args: &[String]) -> Result<(), String> {
                 println!("    - [{}] {} ({})", c.kind.as_str(), c.path, c.source);
             }
         }
+        println!(
+            "  mGBA oracle:       [{}] {}",
+            if mgba.available { "OK" } else { "UNAVAILABLE" },
+            mgba.detail
+        );
         println!("  Default --build backend: {default_backend}");
     }
     Ok(())
@@ -442,6 +474,24 @@ fn cmd_recompile(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Default)]
+struct MgbaDiagOpts {
+    steps: Option<u64>,
+    checkpoint_pc: Option<u32>,
+    checkpoint_frame: Option<u32>,
+    backend: Option<String>,
+    bridge: Option<PathBuf>,
+    gdb: Option<String>,
+    oracle_json: Option<PathBuf>,
+    oracle_fb: Option<PathBuf>,
+}
+
+impl MgbaDiagOpts {
+    fn is_enabled(&self) -> bool {
+        self.steps.is_some() || self.checkpoint_pc.is_some() || self.checkpoint_frame.is_some()
+    }
+}
+
 struct DiagnoseOpts {
     ir_max_insns: usize,
     aot_max_insns: usize,
@@ -450,6 +500,7 @@ struct DiagnoseOpts {
     trace_steps: Option<u64>,
     cc: Option<String>,
     run_cfg: RunConfig,
+    mgba: MgbaDiagOpts,
     as_json: bool,
 }
 
@@ -491,6 +542,23 @@ fn cmd_diagnose(args: &[String]) -> Result<(), String> {
     }
     run_cfg.enable_test_trap_mmio = args.iter().any(|a| a == "--enable-test-traps");
 
+    let mgba = MgbaDiagOpts {
+        steps: parse_flag_value(args, "--mgba-steps")
+            .map(|s| s.parse::<u64>().map_err(|e| format!("invalid --mgba-steps: {e}")))
+            .transpose()?,
+        checkpoint_pc: parse_flag_value(args, "--mgba-checkpoint-pc")
+            .map(parse_hex_u32)
+            .transpose()?,
+        checkpoint_frame: parse_flag_value(args, "--mgba-checkpoint-frame")
+            .map(|s| s.parse::<u32>().map_err(|e| format!("invalid --mgba-checkpoint-frame: {e}")))
+            .transpose()?,
+        backend: parse_flag_value(args, "--mgba-backend").map(|s| s.to_string()),
+        bridge: parse_flag_value(args, "--mgba-bridge").map(PathBuf::from),
+        gdb: parse_flag_value(args, "--gdb").map(|s| s.to_string()),
+        oracle_json: parse_flag_value(args, "--oracle-json").map(PathBuf::from),
+        oracle_fb: parse_flag_value(args, "--oracle-fb").map(PathBuf::from),
+    };
+
     let opts = DiagnoseOpts {
         ir_max_insns: user_max_insns.unwrap_or(200),
         aot_max_insns: user_max_insns.unwrap_or(2000),
@@ -499,6 +567,7 @@ fn cmd_diagnose(args: &[String]) -> Result<(), String> {
         trace_steps,
         cc,
         run_cfg,
+        mgba,
         as_json,
     };
 
@@ -560,6 +629,7 @@ fn cmd_diagnose(args: &[String]) -> Result<(), String> {
                 trace_steps: opts.trace_steps,
                 cc: opts.cc.clone(),
                 run_cfg: target_run_cfg,
+                mgba: opts.mgba.clone(),
                 as_json: opts.as_json,
             };
             let res = diagnose_one_target(target, label, Some(&sub_dir), &target_opts)?;
@@ -809,6 +879,12 @@ fn diagnose_one_target(
         }
     }
 
+    let correctness = if opts.mgba.is_enabled() && target.gba.is_some() {
+        target.entrypoint_bytes().map(|rom| run_diagnose_mgba_check(rom, &opts.mgba, opts.run_cfg.max_steps))
+    } else {
+        None
+    };
+
     let bundle = build_diagnostic_bundle(&DiagnosticInput {
         target,
         ir: ir.as_ref(),
@@ -821,7 +897,7 @@ fn diagnose_one_target(
         aot_error: aot_error.as_deref(),
         framebuffer: fb.as_ref(),
         shareable: opts.shareable,
-        correctness: None,
+        correctness: correctness.as_ref(),
     });
 
     if let Some(d) = out_dir {
@@ -1040,6 +1116,361 @@ fn check_entry(name: &str, passed: bool, detail: String) -> JsonValue {
     ])
 }
 
+fn open_mgba_oracle(
+    rom: &[u8],
+    backend: &str,
+    bridge: Option<&Path>,
+    gdb: Option<&str>,
+    mgba_bin: Option<&Path>,
+    oracle_json: Option<&Path>,
+    oracle_fb: Option<&Path>,
+) -> Result<Box<dyn OracleBackend>, String> {
+    let chosen = if backend.eq_ignore_ascii_case("auto") {
+        if oracle_json.is_some() {
+            "json"
+        } else if gdb.is_some() {
+            "gdb"
+        } else {
+            "libmgba"
+        }
+    } else {
+        backend
+    };
+
+    match chosen.to_ascii_lowercase().as_str() {
+        "json" => {
+            let jp = oracle_json.ok_or("--backend json requires --oracle-json <path>")?;
+            Ok(Box::new(RecordedJsonOracle::from_files(jp, oracle_fb)?))
+        }
+        "gdb" => {
+            if let Some(addr) = gdb {
+                Ok(Box::new(GdbRspOracle::connect(addr)?))
+            } else {
+                Ok(Box::new(GdbRspOracle::spawn_mgba_sdl(rom, mgba_bin)?))
+            }
+        }
+        "libmgba" => Ok(Box::new(LibMgbaOracle::spawn(rom, bridge)?)),
+        other => Err(format!("unknown mGBA backend '{other}' (expected auto|libmgba|gdb|json)")),
+    }
+}
+
+fn run_diagnose_mgba_check(rom: &[u8], opts: &MgbaDiagOpts, max_steps: u64) -> ExternalCorrectness {
+    let backend = opts.backend.as_deref().unwrap_or("auto");
+    let mut oracle = match open_mgba_oracle(
+        rom,
+        backend,
+        opts.bridge.as_deref(),
+        opts.gdb.as_deref(),
+        None,
+        opts.oracle_json.as_deref(),
+        opts.oracle_fb.as_deref(),
+    ) {
+        Ok(o) => o,
+        Err(e) => {
+            return ExternalCorrectness {
+                status: CheckStatus::NotChecked,
+                oracle: None,
+                detail: format!("correctness: NOT CHECKED (failed to start mGBA oracle: {e})"),
+            };
+        }
+    };
+    let ora_name = oracle.oracle_name();
+    if let Some(steps) = opts.steps {
+        return match compare_step_by_step(rom, oracle.as_mut(), steps, &[], true, None) {
+            Ok(rep) => ExternalCorrectness {
+                status: if rep.passed { CheckStatus::Pass } else { CheckStatus::Fail },
+                oracle: Some(ora_name.clone()),
+                detail: if rep.passed {
+                    format!("mGBA step-by-step PASS ({} instructions, full RAM={})", rep.steps_compared, rep.full_ram_checked)
+                } else {
+                    let s = rep.first_mismatch.as_ref().map(|m| m.step).unwrap_or(0);
+                    let pc = rep.first_mismatch.as_ref().map(|m| m.exec_pc).unwrap_or(0);
+                    format!("mGBA step-by-step FAIL at step {s} (pc=0x{pc:08x})")
+                },
+            },
+            Err(e) => ExternalCorrectness {
+                status: CheckStatus::Fail,
+                oracle: Some(ora_name),
+                detail: format!("mGBA step-by-step error: {e}"),
+            },
+        };
+    }
+    if let Some(pc) = opts.checkpoint_pc {
+        return match compare_checkpoint_pc(rom, oracle.as_mut(), pc, 1, max_steps, &[], false, false, 0, 0) {
+            Ok(rep) => ExternalCorrectness {
+                status: if rep.passed { CheckStatus::Pass } else { CheckStatus::Fail },
+                oracle: Some(ora_name.clone()),
+                detail: if rep.passed {
+                    format!("mGBA PC checkpoint 0x{pc:08x} PASS (regs + RAM match)")
+                } else {
+                    format!(
+                        "mGBA PC checkpoint 0x{pc:08x} FAIL (regs_diff={}, cpsr_diff={}, ram_diff={})",
+                        rep.reg_diffs.len(),
+                        rep.cpsr_diff.is_some(),
+                        rep.mem_region_diffs.join(",")
+                    )
+                },
+            },
+            Err(e) => ExternalCorrectness {
+                status: CheckStatus::Fail,
+                oracle: Some(ora_name),
+                detail: format!("mGBA PC checkpoint error: {e}"),
+            },
+        };
+    }
+    let frame = opts.checkpoint_frame.unwrap_or(1);
+    match compare_checkpoint_frame(rom, oracle.as_mut(), frame, max_steps, &[], 0, 0) {
+        Ok(rep) => {
+            let (diff_px, max_ch) = rep
+                .framebuffer_diff
+                .as_ref()
+                .map(|d| (d.differing_pixels, d.max_channel_diff))
+                .unwrap_or((usize::MAX, 255));
+            ExternalCorrectness {
+                status: if rep.passed { CheckStatus::Pass } else { CheckStatus::Fail },
+                oracle: Some(ora_name),
+                detail: if rep.passed {
+                    format!("mGBA scene frame {frame} PASS (0 differing pixels, max channel diff 0)")
+                } else {
+                    format!("mGBA scene frame {frame} FAIL ({diff_px} differing pixels, max channel diff {max_ch})")
+                },
+            }
+        }
+        Err(e) => ExternalCorrectness {
+            status: CheckStatus::Fail,
+            oracle: Some(ora_name),
+            detail: format!("mGBA scene frame {frame} error: {e}"),
+        },
+    }
+}
+
+fn save_recorded_oracle(path: &Path, data: &RecordedOracleData, fb: Option<&ur_core::image::Framebuffer>) -> Result<(), String> {
+    write_text_file(path, &data.to_json().to_json_pretty())?;
+    if let Some(img) = fb {
+        let fb_name = format!(
+            "{}_fb.bmp",
+            path.file_stem().and_then(|s| s.to_str()).unwrap_or("oracle")
+        );
+        let fb_path = path.parent().unwrap_or_else(|| Path::new(".")).join(fb_name);
+        img.write_bmp(&fb_path)
+            .map_err(|e| format!("failed writing oracle BMP {}: {e}", fb_path.display()))?;
+    }
+    Ok(())
+}
+
+fn cmd_compare_mgba(args: &[String]) -> Result<(), String> {
+    let path = args.first().ok_or("compare-mgba requires <rom.gba>")?;
+    let target = load_target(Path::new(path)).map_err(|e| e.to_string())?;
+    if target.gba.is_none() {
+        return Err("compare-mgba currently supports GBA (.gba) ROMs only".into());
+    }
+    let rom = target
+        .entrypoint_bytes()
+        .ok_or("GBA target has no ROM bytes")?
+        .to_vec();
+
+    let as_json = args.iter().any(|a| a == "--json");
+    let no_full_ram = args.iter().any(|a| a == "--no-full-ram");
+    let watch_only = args.iter().any(|a| a == "--watch-only");
+    let compare_fb = args.iter().any(|a| a == "--compare-fb");
+    let backend = parse_flag_value(args, "--backend").unwrap_or("auto");
+    let bridge = parse_flag_value(args, "--mgba-bridge").map(PathBuf::from);
+    let gdb = parse_flag_value(args, "--gdb");
+    let mgba_bin = parse_flag_value(args, "--mgba-bin").map(PathBuf::from);
+    let oracle_json = parse_flag_value(args, "--oracle-json").map(PathBuf::from);
+    let oracle_fb = parse_flag_value(args, "--oracle-fb").map(PathBuf::from);
+    let save_oracle = parse_flag_value(args, "--save-oracle").map(PathBuf::from);
+    let out_dir = parse_flag_value(args, "--out-dir").map(PathBuf::from);
+
+    let max_steps = parse_flag_value(args, "--max-steps")
+        .map(|s| s.parse::<u64>().map_err(|e| format!("invalid --max-steps: {e}")))
+        .transpose()?
+        .unwrap_or(20_000_000);
+    let hit = parse_flag_value(args, "--hit")
+        .map(|s| s.parse::<u32>().map_err(|e| format!("invalid --hit: {e}")))
+        .transpose()?
+        .unwrap_or(1);
+    let max_pixel_diff = parse_flag_value(args, "--max-pixel-diff")
+        .map(|s| s.parse::<usize>().map_err(|e| format!("invalid --max-pixel-diff: {e}")))
+        .transpose()?
+        .unwrap_or(0);
+    let max_channel_diff = parse_flag_value(args, "--max-channel-diff")
+        .map(|s| s.parse::<u8>().map_err(|e| format!("invalid --max-channel-diff: {e}")))
+        .transpose()?
+        .unwrap_or(0);
+
+    let watches = parse_flag_values(args, "--watch")
+        .into_iter()
+        .map(MemoryWatch::parse)
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let checkpoint_pc = parse_flag_value(args, "--checkpoint-pc")
+        .map(parse_hex_u32)
+        .transpose()?;
+    let checkpoint_frame = parse_flag_value(args, "--checkpoint-frame")
+        .map(|s| s.parse::<u32>().map_err(|e| format!("invalid --checkpoint-frame: {e}")))
+        .transpose()?;
+    let step_limit = parse_flag_value(args, "--steps")
+        .map(|s| s.parse::<u64>().map_err(|e| format!("invalid --steps: {e}")))
+        .transpose()?;
+
+    if checkpoint_pc.is_some() && checkpoint_frame.is_some() {
+        return Err("specify only one of --checkpoint-pc or --checkpoint-frame".into());
+    }
+
+    let mut oracle = open_mgba_oracle(
+        &rom,
+        backend,
+        bridge.as_deref(),
+        gdb,
+        mgba_bin.as_deref(),
+        oracle_json.as_deref(),
+        oracle_fb.as_deref(),
+    )?;
+
+    if let Some(target_pc) = checkpoint_pc {
+        let rep = compare_checkpoint_pc(
+            &rom,
+            oracle.as_mut(),
+            target_pc,
+            hit,
+            max_steps,
+            &watches,
+            watch_only,
+            compare_fb,
+            max_pixel_diff,
+            max_channel_diff,
+        )?;
+        if let Some(sp) = save_oracle.as_deref() {
+            let rec = RecordedOracleData::Checkpoint {
+                oracle_name: rep.oracle_name.clone(),
+                kind: "checkpoint_pc".into(),
+                checkpoint: rep.oracle_checkpoint.clone(),
+            };
+            save_recorded_oracle(sp, &rec, rep.oracle_fb.as_ref())?;
+        }
+        let md = rep.format_markdown();
+        let json = rep.to_json();
+        write_checkpoint_outputs(out_dir.as_deref(), &json, &md, &rep)?;
+        if as_json {
+            println!("{}", json.to_json_pretty());
+        } else {
+            print!("{md}");
+        }
+        return if rep.passed {
+            Ok(())
+        } else {
+            Err("mGBA checkpoint-pc comparison failed".into())
+        };
+    }
+
+    if let Some(target_frame) = checkpoint_frame {
+        let rep = compare_checkpoint_frame(
+            &rom,
+            oracle.as_mut(),
+            target_frame,
+            max_steps,
+            &watches,
+            max_pixel_diff,
+            max_channel_diff,
+        )?;
+        if let Some(sp) = save_oracle.as_deref() {
+            let rec = RecordedOracleData::Checkpoint {
+                oracle_name: rep.oracle_name.clone(),
+                kind: "checkpoint_frame".into(),
+                checkpoint: rep.oracle_checkpoint.clone(),
+            };
+            save_recorded_oracle(sp, &rec, rep.oracle_fb.as_ref())?;
+        }
+        let md = rep.format_markdown();
+        let json = rep.to_json();
+        write_checkpoint_outputs(out_dir.as_deref(), &json, &md, &rep)?;
+        if as_json {
+            println!("{}", json.to_json_pretty());
+        } else {
+            print!("{md}");
+        }
+        return if rep.passed {
+            Ok(())
+        } else {
+            Err("mGBA checkpoint-frame comparison failed".into())
+        };
+    }
+
+    let steps = step_limit.unwrap_or(512);
+    let mut rec_slot = RecordedOracleData::StepTrace {
+        oracle_name: oracle.oracle_name(),
+        initial: ur_runtime::StepSnapshot {
+            step: 0,
+            exec_pc: 0,
+            disasm: String::new(),
+            oracle_steps: 0,
+            cpu: ur_runtime::CpuSnapshot {
+                pc: 0,
+                cpsr: 0,
+                regs: [0; 16],
+            },
+            ram_fingerprints: None,
+            watches: Vec::new(),
+        },
+        steps: Vec::new(),
+    };
+    let rec_opt = if save_oracle.is_some() {
+        Some(&mut rec_slot)
+    } else {
+        None
+    };
+    let rep = compare_step_by_step(&rom, oracle.as_mut(), steps, &watches, !no_full_ram, rec_opt)?;
+    if let Some(sp) = save_oracle.as_deref() {
+        save_recorded_oracle(sp, &rec_slot, None)?;
+    }
+    let md = rep.format_markdown();
+    let json = rep.to_json();
+    if let Some(d) = out_dir.as_deref() {
+        fs::create_dir_all(d).map_err(|e| format!("failed creating {}: {e}", d.display()))?;
+        write_text_file(&d.join("mgba_compare.json"), &json.to_json_pretty())?;
+        write_text_file(&d.join("MGBA_COMPARE.md"), &md)?;
+    }
+    if as_json {
+        println!("{}", json.to_json_pretty());
+    } else {
+        print!("{md}");
+    }
+    if rep.passed {
+        Ok(())
+    } else {
+        Err("mGBA step-by-step comparison failed".into())
+    }
+}
+
+fn write_checkpoint_outputs(
+    out_dir: Option<&Path>,
+    json: &JsonValue,
+    md: &str,
+    rep: &ur_runtime::CheckpointCompareReport,
+) -> Result<(), String> {
+    let Some(d) = out_dir else {
+        return Ok(());
+    };
+    fs::create_dir_all(d).map_err(|e| format!("failed creating {}: {e}", d.display()))?;
+    write_text_file(&d.join("mgba_compare.json"), &json.to_json_pretty())?;
+    write_text_file(&d.join("MGBA_COMPARE.md"), md)?;
+    if let (Some(uf), Some(of)) = (&rep.unirecomp_fb, &rep.oracle_fb) {
+        uf.write_bmp(&d.join("unirecomp_fb.bmp"))
+            .map_err(|e| format!("failed writing unirecomp_fb.bmp: {e}"))?;
+        of.write_bmp(&d.join("mgba_fb.bmp"))
+            .map_err(|e| format!("failed writing mgba_fb.bmp: {e}"))?;
+        if let Some(diff) = &rep.framebuffer_diff {
+            if !diff.exact_match {
+                let vis = render_diff_framebuffer(uf, of);
+                vis.write_bmp(&d.join("diff_fb.bmp"))
+                    .map_err(|e| format!("failed writing diff_fb.bmp: {e}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn parse_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     let mut iter = args.iter();
     while let Some(a) = iter.next() {
@@ -1051,6 +1482,25 @@ fn parse_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         }
     }
     None
+}
+
+fn parse_flag_values<'a>(args: &'a [String], flag: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let prefix = format!("{flag}=");
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag {
+            if let Some(val) = args.get(i + 1) {
+                out.push(val.as_str());
+                i += 2;
+                continue;
+            }
+        } else if let Some(rest) = args[i].strip_prefix(&prefix) {
+            out.push(rest);
+        }
+        i += 1;
+    }
+    out
 }
 
 fn write_text_file(path: &Path, content: &str) -> Result<(), String> {

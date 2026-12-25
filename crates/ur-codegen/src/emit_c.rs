@@ -399,7 +399,12 @@ fn emit_block_fn(
 
     for gi in &block.guest_insns {
         emitted += 1;
-        let _ = writeln!(out, "    if (*p_steps >= max_steps) goto ur_blk_done;");
+        let _ = writeln!(out, "    if (cpu->halted) goto ur_blk_done;");
+        let _ = writeln!(
+            out,
+            "    if (*p_steps >= max_steps) {{ cpu->pc = 0x{:x}ULL; goto ur_blk_done; }}",
+            gi.addr
+        );
         let _ = writeln!(
             out,
             "    (*p_steps)++; (*p_bsteps)++; cpu->pc = 0x{:x}ULL; /* {} */",

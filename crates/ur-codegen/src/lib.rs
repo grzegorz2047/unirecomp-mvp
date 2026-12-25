@@ -216,4 +216,281 @@ mod tests {
         assert!(!diff.static_cfg_incomplete, "trace-guided AOT must lift IWRAM routine");
         let _ = fs::remove_dir_all(&base);
     }
+
+    fn build_gba_test_rom(title: &str, code_bytes: &[u8]) -> Vec<u8> {
+        let mut rom = vec![0u8; 4096];
+        rom[0..4].copy_from_slice(&0xEA00_002Eu32.to_le_bytes()); // b 0x0800_00C0
+        let tbytes = title.as_bytes();
+        let tlen = tbytes.len().min(12);
+        rom[0xA0..0xA0 + tlen].copy_from_slice(&tbytes[..tlen]);
+        rom[0xAC..0xB0].copy_from_slice(b"URT1");
+        rom[0xB0..0xB2].copy_from_slice(b"UR");
+        rom[0xB2] = 0x96;
+        let mut chk: u8 = 0;
+        for &b in &rom[0xA0..0xBD] {
+            chk = chk.wrapping_sub(b);
+        }
+        rom[0xBD] = chk.wrapping_sub(0x19);
+        rom[0xC0..0xC0 + code_bytes.len()].copy_from_slice(code_bytes);
+        rom
+    }
+
+    fn run_aot_json(bin: &std::path::Path, max_steps: u64) -> ur_core::json::JsonValue {
+        let out = std::process::Command::new(bin)
+            .args([
+                "--json",
+                "--max-steps",
+                &max_steps.to_string(),
+                "--max-frames",
+                "2",
+            ])
+            .output()
+            .expect("failed to run AOT binary");
+        assert!(
+            out.status.success(),
+            "AOT exited non-zero ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let s = String::from_utf8_lossy(&out.stdout);
+        ur_core::json::parse_json(&s).unwrap_or_else(|e| panic!("bad AOT JSON: {e}\n{s}"))
+    }
+
+    fn find_reg<'a>(regs: &'a [(String, String)], name: &str) -> &'a str {
+        regs.iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+            .unwrap_or_else(|| panic!("register '{name}' missing in {regs:?}"))
+    }
+
+    #[test]
+    fn stop_pc_parity_arm_key_wait_loop_25_steps() {
+        use ur_core::formats::detect::load_bytes;
+        use ur_runtime::run_target;
+
+        // "Czekanie na klawisz A" ROM: polls KEYINPUT bit 0 in a 3-insn loop.
+        let words = [
+            0xE3A0_0301u32,
+            0xE280_0E13,
+            0xE1D0_10B0,
+            0xE311_0001,
+            0x1AFF_FFFC,
+        ];
+        let mut code = Vec::with_capacity(words.len() * 4);
+        for w in words {
+            code.extend_from_slice(&w.to_le_bytes());
+        }
+        let rom = build_gba_test_rom("URKEYWAIT", &code);
+        let target = load_bytes("mem://key_wait.gba", "key_wait.gba", "gba", rom).unwrap();
+
+        let base = std::env::temp_dir().join("ur_codegen_stop_pc_arm");
+        let _ = fs::remove_dir_all(&base);
+        let opts = RecompileOptions {
+            out_dir: base.clone(),
+            max_insns: 2000,
+            build: true,
+            backend: RecompileBackend::C11,
+            cc: None,
+            abi_override: None,
+            embed_limit_bytes: 256 * 1024,
+            trace_guided: false,
+        };
+        let res = recompile_target(&target, &opts).expect("recompile key_wait failed");
+        let bin = res.binary_path.expect("native binary built");
+
+        for k in 0u64..=25 {
+            let expected_pc = match k {
+                0 => 0x0800_0000u64,
+                1 => 0x0800_00C0,
+                2 => 0x0800_00C4,
+                _ => [0x0800_00C8u64, 0x0800_00CC, 0x0800_00D0][((k - 3) % 3) as usize],
+            };
+            let expected_hex = format!("0x{expected_pc:x}");
+            let cfg = RunConfig {
+                max_steps: k,
+                max_frames: 2,
+                ..RunConfig::default()
+            };
+            let (interp, _) = run_target(&target, &cfg).unwrap();
+            let (jit, _) = run_target_jit(&target, &cfg).unwrap();
+            let aot = run_aot_json(&bin, k);
+            let aot_steps = aot.get("steps_executed").and_then(|v| v.as_f64()).map(|n| n as u64);
+            let aot_pc = aot.get("pc").and_then(|v| v.as_str());
+
+            assert_eq!(interp.steps_executed, k, "interp steps mismatch at max_steps={k}");
+            assert_eq!(jit.steps_executed, k, "jit steps mismatch at max_steps={k}");
+            assert_eq!(aot_steps, Some(k), "aot steps mismatch at max_steps={k}");
+            assert_eq!(
+                find_reg(&interp.final_regs, "pc"),
+                expected_hex,
+                "interp pc mismatch at max_steps={k}"
+            );
+            assert_eq!(
+                find_reg(&jit.final_regs, "pc"),
+                expected_hex,
+                "jit pc mismatch at max_steps={k}"
+            );
+            assert_eq!(
+                aot_pc,
+                Some(expected_hex.as_str()),
+                "aot pc mismatch at max_steps={k}"
+            );
+            assert_eq!(interp.final_regs, jit.final_regs, "regs mismatch at max_steps={k}");
+            assert!(interp.traps.is_empty(), "unexpected interp traps at max_steps={k}: {:?}", interp.traps);
+            assert!(jit.traps.is_empty(), "unexpected jit traps at max_steps={k}: {:?}", jit.traps);
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stop_pc_parity_thumb_loop_25_steps() {
+        use ur_core::formats::detect::load_bytes;
+        use ur_runtime::{lift_target_cfg, run_target, run_target_with_trace};
+
+        let mut code = Vec::new();
+        // ARM entry trampoline: add r0, pc, #1 ; bx r0  -> Thumb @ 0x0800_00C8
+        for w in [0xE28F_0001u32, 0xE12F_FF10] {
+            code.extend_from_slice(&w.to_le_bytes());
+        }
+        // Thumb loop: movs r1, #0 ; adds r1, #1 ; adds r2, r1, #0 ; cmp r1, #0 ; bne 0x0800_00CA
+        for hw in [0x2100u16, 0x3101, 0x1C0A, 0x2900, 0xD1FB] {
+            code.extend_from_slice(&hw.to_le_bytes());
+        }
+        let rom = build_gba_test_rom("URTHUMBLOOP", &code);
+        let target = load_bytes("mem://thumb_loop.gba", "thumb_loop.gba", "gba", rom).unwrap();
+
+        let static_prog = lift_target_cfg(&target, 2000).unwrap();
+        let (_, _, trace_prog) = run_target_with_trace(
+            &target,
+            &RunConfig {
+                max_steps: 32,
+                ..RunConfig::default()
+            },
+        )
+        .unwrap();
+        let merged = merge_ir_programs(static_prog, trace_prog, 2000);
+
+        let base = std::env::temp_dir().join("ur_codegen_stop_pc_thumb");
+        let _ = fs::remove_dir_all(&base);
+        let opts = RecompileOptions {
+            out_dir: base.clone(),
+            max_insns: 2000,
+            build: true,
+            backend: RecompileBackend::C11,
+            cc: None,
+            abi_override: None,
+            embed_limit_bytes: 256 * 1024,
+            trace_guided: false,
+        };
+        let res = recompile_target_with_program(&target, &merged, &opts)
+            .expect("recompile thumb_loop failed");
+        let bin = res.binary_path.expect("native binary built");
+
+        for k in 0u64..=25 {
+            let expected_pc = match k {
+                0 => 0x0800_0000u64,
+                1 => 0x0800_00C0,
+                2 => 0x0800_00C4,
+                3 => 0x0800_00C8,
+                _ => [0x0800_00CAu64, 0x0800_00CC, 0x0800_00CE, 0x0800_00D0][((k - 4) % 4) as usize],
+            };
+            let expected_hex = format!("0x{expected_pc:x}");
+            let cfg = RunConfig {
+                max_steps: k,
+                max_frames: 2,
+                ..RunConfig::default()
+            };
+            let (interp, _) = run_target(&target, &cfg).unwrap();
+            let (jit, _) = run_target_jit(&target, &cfg).unwrap();
+            let aot = run_aot_json(&bin, k);
+            let aot_steps = aot.get("steps_executed").and_then(|v| v.as_f64()).map(|n| n as u64);
+            let aot_pc = aot.get("pc").and_then(|v| v.as_str());
+
+            assert_eq!(interp.steps_executed, k, "interp steps mismatch at max_steps={k}");
+            assert_eq!(jit.steps_executed, k, "jit steps mismatch at max_steps={k}");
+            assert_eq!(aot_steps, Some(k), "aot steps mismatch at max_steps={k}");
+            assert_eq!(
+                find_reg(&interp.final_regs, "pc"),
+                expected_hex,
+                "interp pc mismatch at max_steps={k}"
+            );
+            assert_eq!(
+                find_reg(&jit.final_regs, "pc"),
+                expected_hex,
+                "jit pc mismatch at max_steps={k}"
+            );
+            assert_eq!(
+                aot_pc,
+                Some(expected_hex.as_str()),
+                "aot pc mismatch at max_steps={k}"
+            );
+            assert_eq!(interp.final_regs, jit.final_regs, "regs mismatch at max_steps={k}");
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stop_pc_parity_x86_64_mid_block_25_steps() {
+        use ur_runtime::run_target;
+
+        let target = load_demo_homebrew_pkg().unwrap();
+        let base = std::env::temp_dir().join("ur_codegen_stop_pc_x86");
+        let _ = fs::remove_dir_all(&base);
+        let opts = RecompileOptions {
+            out_dir: base.clone(),
+            max_insns: 2000,
+            build: true,
+            backend: RecompileBackend::C11,
+            cc: None,
+            abi_override: None,
+            embed_limit_bytes: 256 * 1024,
+            trace_guided: false,
+        };
+        let res = recompile_target(&target, &opts).expect("recompile demo_homebrew failed");
+        let bin = res.binary_path.expect("native binary built");
+
+        let mut hit_max_steps = 0usize;
+        for k in 0u64..=25 {
+            let cfg = RunConfig {
+                max_steps: k,
+                max_frames: 2,
+                ..RunConfig::default()
+            };
+            let (interp, _) = run_target(&target, &cfg).unwrap();
+            let (jit, _) = run_target_jit(&target, &cfg).unwrap();
+            let aot = run_aot_json(&bin, k);
+            let aot_steps = aot.get("steps_executed").and_then(|v| v.as_f64()).map(|n| n as u64);
+            let aot_pc = aot.get("pc").and_then(|v| v.as_str());
+
+            if interp.halt_reason.contains("reached max_steps") {
+                hit_max_steps += 1;
+            }
+            assert_eq!(
+                interp.steps_executed, jit.steps_executed,
+                "interp vs jit steps mismatch at max_steps={k}"
+            );
+            assert_eq!(
+                aot_steps,
+                Some(interp.steps_executed),
+                "aot vs interp steps mismatch at max_steps={k}"
+            );
+            let interp_rip = find_reg(&interp.final_regs, "rip");
+            let jit_rip = find_reg(&jit.final_regs, "rip");
+            assert_eq!(interp_rip, jit_rip, "interp vs jit rip mismatch at max_steps={k}");
+            assert_eq!(
+                aot_pc,
+                Some(interp_rip),
+                "aot pc vs interp rip mismatch at max_steps={k}"
+            );
+            assert_eq!(interp.final_regs, jit.final_regs, "regs mismatch at max_steps={k}");
+        }
+        assert!(
+            hit_max_steps >= 10,
+            "expected at least 10 mid-block max_steps stops on demo_homebrew.pkg, got {hit_max_steps}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

@@ -441,7 +441,7 @@ fn cmd_recompile(args: &[String]) -> Result<(), String> {
                 None => format!("verify={} ", d.verify_steps),
             };
             println!(
-                "Differential verify: [{}] {trace_label}interp={} ms vs target={} ms | steps={} exit={} halt={} stdout={} regs={} ram={} fb_sha={} traps={}",
+                "Differential verify: [{}] {trace_label}interp={} ms vs target={} ms | steps={} exit={} halt={} stdout={} regs={} ram={} fb_sha={} audio_sha={} traps={}",
                 if d.passed { "PASS" } else { "FAIL" },
                 d.interp_ms,
                 d.aot_ms,
@@ -452,6 +452,7 @@ fn cmd_recompile(args: &[String]) -> Result<(), String> {
                 d.final_regs_match,
                 d.ram_sha_match,
                 d.fb_sha_match,
+                d.audio_sha_match,
                 d.traps_match
             );
             if let Some(sha) = &d.aot_fb_sha {

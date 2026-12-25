@@ -796,6 +796,11 @@ fn evaluate_jit_parity(
     let j_sha = j_rep.framebuffer.as_ref().map(|f| f.sha256.as_str());
     let fb_ok = i_sha == j_sha;
 
+    let i_audio = i_rep.audio.as_ref();
+    let j_audio = j_rep.audio.as_ref();
+    let audio_ok = i_audio.map(|a| (a.pcm_sha256.as_str(), a.dma_fifo_a_refills, a.dma_fifo_b_refills))
+        == j_audio.map(|a| (a.pcm_sha256.as_str(), a.dma_fifo_a_refills, a.dma_fifo_b_refills));
+
     let i_traps: BTreeSet<(&str, u64)> = i_rep
         .traps
         .iter()
@@ -821,6 +826,13 @@ fn evaluate_jit_parity(
             i_rep.ram_sha256, j_rep.ram_sha256
         ));
     }
+    if !audio_ok {
+        reg_diffs.push(format!(
+            "audio_sha: interp={:?} vs jit={:?}",
+            i_audio.map(|a| &a.pcm_sha256),
+            j_audio.map(|a| &a.pcm_sha256)
+        ));
+    }
     for (name, iv) in &i_rep.final_regs {
         match j_rep.final_regs.iter().find(|(n, _)| n == name) {
             Some((_, jv)) if jv != iv => reg_diffs.push(format!("{name}: interp={iv} vs jit={jv}")),
@@ -837,23 +849,24 @@ fn evaluate_jit_parity(
             .unwrap_or(false)
     });
 
-    let passed = steps_ok && exit_ok && stdout_ok && ram_ok && fb_ok && traps_ok && regs_ok;
+    let passed = steps_ok && exit_ok && stdout_ok && ram_ok && fb_ok && audio_ok && traps_ok && regs_ok;
     let status = if passed { CheckStatus::Pass } else { CheckStatus::Fail };
     let detail = if passed {
         format!(
-            "steps={} exit={} stdout={} ram={} fb_sha={} traps={} final_regs={} ({} regs)",
+            "steps={} exit={} stdout={} ram={} fb_sha={} audio_sha={} traps={} final_regs={} ({} regs)",
             steps_ok,
             exit_ok,
             stdout_ok,
             ram_ok,
             fb_ok,
+            audio_ok,
             traps_ok,
             regs_ok,
             i_rep.final_regs.len()
         )
     } else {
         format!(
-            "MISMATCH steps={steps_ok} exit={exit_ok} stdout={stdout_ok} ram={ram_ok} fb_sha={fb_ok} traps={traps_ok} regs={regs_ok} diffs={reg_diffs:?}"
+            "MISMATCH steps={steps_ok} exit={exit_ok} stdout={stdout_ok} ram={ram_ok} fb_sha={fb_ok} audio_sha={audio_ok} traps={traps_ok} regs={regs_ok} diffs={reg_diffs:?}"
         )
     };
 
@@ -864,6 +877,7 @@ fn evaluate_jit_parity(
         ("stdout_match", JsonValue::Bool(stdout_ok)),
         ("ram_sha_match", JsonValue::Bool(ram_ok)),
         ("fb_sha_match", JsonValue::Bool(fb_ok)),
+        ("audio_sha_match", JsonValue::Bool(audio_ok)),
         ("traps_match", JsonValue::Bool(traps_ok)),
         ("final_regs_match", JsonValue::Bool(regs_ok)),
         (
@@ -916,7 +930,7 @@ fn evaluate_aot_parity(
             name: "aot_c11_parity".into(),
             status,
             detail: format!(
-                "{back}: {trace_info}interp={} ms vs target={} ms | steps={} exit={} halt={} stdout={} regs={} ram={} fb_sha={} traps={}{note}",
+                "{back}: {trace_info}interp={} ms vs target={} ms | steps={} exit={} halt={} stdout={} regs={} ram={} fb_sha={} audio_sha={} traps={}{note}",
                 diff.interp_ms,
                 diff.aot_ms,
                 diff.steps_match,
@@ -926,6 +940,7 @@ fn evaluate_aot_parity(
                 diff.final_regs_match,
                 diff.ram_sha_match,
                 diff.fb_sha_match,
+                diff.audio_sha_match,
                 diff.traps_match
             ),
         };

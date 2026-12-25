@@ -1,7 +1,8 @@
-//! Clean-room GBA platform bus, mirrors, hardware timers TM0-3, DMA0-3 (Immediate/VBlank/HBlank),
-//! generic IRQ/VCount hook, SIO/RCNT, Audio MMIO, Flash 128 KB, BIOS HLE, and PPU Mode 0-4/OBJ/Fade.
+//! Clean-room GBA platform bus, mirrors, hardware timers TM0-3, DMA0-3 (Immediate/VBlank/HBlank/Sound FIFO),
+//! generic IRQ/VCount hook, SIO/RCNT, Audio APU (Direct Sound + PSG Ch1-4), Flash 128 KB, BIOS HLE, and PPU Mode 0-4/OBJ/Fade.
 
 use crate::cpu::CpuState;
+use crate::platform::gba_audio::{AudioSummary, GbaAudio};
 use crate::platform::gba_clock::{
     GBA_CYCLES_PER_AUDIO_SAMPLE, GBA_CYCLES_PER_FRAME, GBA_CYCLES_PER_HBLANK,
     GBA_CYCLES_PER_SCANLINE, GBA_CYCLES_PER_STEP, GBA_TIMER_PRESCALERS, GBA_TOTAL_SCANLINES,
@@ -197,6 +198,7 @@ pub struct GbaPlatform {
     pub ppu_dirty: bool,
     pub vcount: u16,
     pub cycles: u64,
+    pub audio: GbaAudio,
     pub enable_test_trap_mmio: bool,
     pub traps: Vec<ShimTrap>,
     pub events: BTreeMap<(String, u64), PlatformEvent>,
@@ -240,6 +242,7 @@ impl GbaPlatform {
             ppu_dirty: false,
             vcount: 0,
             cycles: 0,
+            audio: GbaAudio::new(),
             enable_test_trap_mmio,
             traps: Vec::new(),
             events: BTreeMap::new(),
@@ -395,6 +398,10 @@ impl GbaPlatform {
         self.cycles / GBA_CYCLES_PER_AUDIO_SAMPLE
     }
 
+    pub fn audio_summary(&self) -> AudioSummary {
+        self.audio.summary()
+    }
+
     pub fn scanline_cycle(&self) -> u16 {
         (self.cycles % GBA_CYCLES_PER_SCANLINE) as u16
     }
@@ -412,6 +419,67 @@ impl GbaPlatform {
             }
         }
         false
+    }
+
+    fn run_sound_fifo_dma(&mut self, fifo_idx: usize, fifo_addr: u32) -> bool {
+        let mut fired = false;
+        for ch in 1..=2usize {
+            let base = 0xB0 + ch * 12;
+            let cnt_h = u16::from_le_bytes([self.io[base + 10], self.io[base + 11]]);
+            if (cnt_h & 0x8000) == 0 || ((cnt_h >> 12) & 3) != 3 {
+                continue;
+            }
+            if (self.dma_dad_cur[ch] & !3) != fifo_addr {
+                continue;
+            }
+            let src_ctrl = (cnt_h >> 7) & 3;
+            let src_delta: i64 = match src_ctrl {
+                1 => -4,
+                2 => 0,
+                _ => 4,
+            };
+            let mut s_addr = self.dma_sad_cur[ch] as u64;
+            for _ in 0..4 {
+                let word = self.read_mem(0, s_addr & !3, Width::W32) as u32;
+                self.audio.push_fifo_word(fifo_idx, word);
+                s_addr = (s_addr as i64).wrapping_add(src_delta) as u32 as u64;
+            }
+            self.dma_sad_cur[ch] = s_addr as u32;
+            self.audio.record_fifo_dma_refill(fifo_idx);
+            if (cnt_h & 0x4000) != 0 {
+                self.io[0x203] |= 1u8 << ch;
+            }
+            if (cnt_h & 0x0200) == 0 {
+                self.io[base + 11] &= !0x80;
+            }
+            fired = true;
+        }
+        fired
+    }
+
+    fn on_timer_overflow_audio(&mut self, timer_ch: usize, overflows: u64) {
+        if !self.audio.master_enable || overflows == 0 {
+            return;
+        }
+        let fifo_a_timer = ((self.io[0x83] >> 2) & 1) as usize;
+        let fifo_b_timer = ((self.io[0x83] >> 6) & 1) as usize;
+        let timers = [fifo_a_timer, fifo_b_timer];
+        let addrs = [0x0400_00A0u32, 0x0400_00A4u32];
+        for fifo_idx in 0..2usize {
+            if timers[fifo_idx] != timer_ch {
+                continue;
+            }
+            for _ in 0..overflows {
+                let need_dma = self.audio.fifo[fifo_idx].pop_sample();
+                let mut ran_dma = false;
+                if need_dma {
+                    ran_dma = self.run_sound_fifo_dma(fifo_idx, addrs[fifo_idx]);
+                }
+                if !ran_dma && self.audio.fifo_is_empty(fifo_idx) {
+                    break;
+                }
+            }
+        }
     }
 
     fn tick_timers(&mut self, cycles: u64) {
@@ -450,12 +518,15 @@ impl GbaPlatform {
                 if (ctrl & 0x40) != 0 {
                     self.io[0x202] |= 1u8 << (3 + ch);
                 }
+                if ch == 0 || ch == 1 {
+                    self.on_timer_overflow_audio(ch, ov);
+                }
             }
             self.sync_timer_io(ch);
         }
     }
 
-    /// Advances the single canonical GBA master cycle counter and derives PPU, VBlank, VCount IRQ, DMA, and timers from it.
+    /// Advances the single canonical GBA master cycle counter and derives PPU, VBlank, VCount IRQ, DMA, timers, and audio from it.
     pub fn advance_cycles(&mut self, delta: u64) {
         if delta == 0 {
             return;
@@ -522,7 +593,29 @@ impl GbaPlatform {
             }
         }
 
-        self.tick_timers(delta);
+        if self.audio.master_enable {
+            let mut cur = prev;
+            let mut rem = delta;
+            while rem > 0 {
+                let to_sample = GBA_CYCLES_PER_AUDIO_SAMPLE - (cur % GBA_CYCLES_PER_AUDIO_SAMPLE);
+                let step = rem.min(to_sample);
+                self.tick_timers(step);
+                self.audio.tick_psg(&mut self.io, step);
+                cur = cur.wrapping_add(step);
+                rem -= step;
+                if (cur % GBA_CYCLES_PER_AUDIO_SAMPLE) == 0 {
+                    self.audio.emit_sample(&self.io);
+                }
+            }
+        } else {
+            self.tick_timers(delta);
+            let prev_samples = prev / GBA_CYCLES_PER_AUDIO_SAMPLE;
+            let next_samples = next / GBA_CYCLES_PER_AUDIO_SAMPLE;
+            let sc = next_samples.saturating_sub(prev_samples);
+            if sc > 0 {
+                self.audio.emit_silent_samples(sc);
+            }
+        }
     }
 
     pub fn tick(&mut self, steps: u64) {
@@ -976,9 +1069,15 @@ impl GbaPlatform {
             ];
 
             let n = width.bytes();
+            let write_end = (off + n).min(self.io.len());
+            if off < 0xA8 && write_end > 0x60 {
+                let lo = off.max(0x60);
+                let hi = write_end.min(0xA8);
+                self.audio.write_io(&mut self.io, lo, &bytes[(lo - off)..(hi - off)]);
+            }
             for i in 0..n {
                 let idx = off + i;
-                if idx >= self.io.len() {
+                if idx >= self.io.len() || (0x60..0xA8).contains(&idx) {
                     continue;
                 }
                 if idx == 0x04 {
@@ -1056,24 +1155,61 @@ impl GbaPlatform {
                     if timing == 0 {
                         self.run_dma_channel(ch, 0);
                     } else if timing == 3 {
+                        let dad_aligned = self.dma_dad_cur[ch] & !3;
+                        let is_fifo_dst = (ch == 1 || ch == 2)
+                            && (dad_aligned == 0x0400_00A0 || dad_aligned == 0x0400_00A4);
                         let dma_cnt_addr = IO_BASE + (base as u64) + 10;
-                        let cnt_h = u16::from_le_bytes([self.io[base + 10], self.io[base + 11]]) as u64;
-                        self.record_mmio_trap_custom(
-                            guest_pc,
-                            dma_cnt_addr,
-                            "dma_timing_3",
-                            Some(cnt_h),
-                            &format!("DMA{ch}CNT_H (start timing 3: Special / Sound FIFO)"),
-                        );
-                        self.record_gap(
-                            MmioStatus::Missing,
-                            "dma",
-                            dma_cnt_addr,
-                            &format!("DMA{ch}CNT_H (timing 3: Special / Sound FIFO)"),
-                            "DMA start timing 3 (Sound FIFO / Video Capture) is not implemented; transfer never starts",
-                            guest_pc,
-                            Some(cnt_h),
-                        );
+                        if is_fifo_dst {
+                            // Hardware latches Sound FIFO DMA to fixed dst_ctrl=2 and 32-bit word width.
+                            self.io[base + 10] = (self.io[base + 10] & !0x60) | 0x40;
+                            self.io[base + 11] |= 0x04;
+                            let cnt_h = u16::from_le_bytes([self.io[base + 10], self.io[base + 11]]) as u64;
+                            self.record_event(
+                                "dma_fifo_arm",
+                                dma_cnt_addr,
+                                if ch == 1 { "DMA1CNT_H" } else { "DMA2CNT_H" },
+                                Some(cnt_h),
+                            );
+                        } else {
+                            let cnt_h = u16::from_le_bytes([self.io[base + 10], self.io[base + 11]]) as u64;
+                            let (hint, detail) = if ch == 3 {
+                                (
+                                    "DMA3CNT_H (start timing 3: Video Capture)",
+                                    "DMA3 start timing 3 (Video Capture) is not implemented; transfer never starts",
+                                )
+                            } else if ch == 0 {
+                                (
+                                    "DMA0CNT_H (start timing 3: prohibited)",
+                                    "DMA0 start timing 3 is prohibited on GBA hardware",
+                                )
+                            } else if ch == 1 {
+                                (
+                                    "DMA1CNT_H (start timing 3: non-FIFO destination)",
+                                    "DMA1 start timing 3 requires FIFO_A/FIFO_B destination (0x040000A0/0x040000A4)",
+                                )
+                            } else {
+                                (
+                                    "DMA2CNT_H (start timing 3: non-FIFO destination)",
+                                    "DMA2 start timing 3 requires FIFO_A/FIFO_B destination (0x040000A0/0x040000A4)",
+                                )
+                            };
+                            self.record_mmio_trap_custom(
+                                guest_pc,
+                                dma_cnt_addr,
+                                "dma_timing_3",
+                                Some(cnt_h),
+                                hint,
+                            );
+                            self.record_gap(
+                                MmioStatus::Missing,
+                                "dma",
+                                dma_cnt_addr,
+                                hint,
+                                detail,
+                                guest_pc,
+                                Some(cnt_h),
+                            );
+                        }
                     }
                 }
             }
@@ -1450,9 +1586,7 @@ impl GbaPlatform {
                     self.io[0x120..0x130].fill(0);
                 }
                 if (flags & 0x40) != 0 {
-                    self.io[0x60..0xA8].fill(0);
-                    self.io[0x88] = 0x00;
-                    self.io[0x89] = 0x02;
+                    self.audio.reset_regs_and_synth(&mut self.io);
                 }
                 if (flags & 0x80) != 0 {
                     self.io[0x00..0x60].fill(0);

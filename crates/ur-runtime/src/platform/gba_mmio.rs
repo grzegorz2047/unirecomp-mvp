@@ -183,65 +183,65 @@ pub const GBA_MMIO_TABLE: &[GbaMmioSpec] = &[
         start: 0x060,
         end: 0x07F,
         name: "PSG Sound Ch1-4",
-        status: MmioStatus::Stub,
-        supported_mask: 0x0000,
-        note: "PSG audio registers stored only; sound synthesis not implemented",
+        status: MmioStatus::Implemented,
+        supported_mask: 0xFFFF,
+        note: "PSG pulse/wave/noise synthesis, length, sweep, and volume envelope",
     },
     GbaMmioSpec {
         start: 0x080,
         end: 0x081,
         name: "SOUNDCNT_L",
-        status: MmioStatus::Stub,
-        supported_mask: 0x0000,
-        note: "sound L/R control stored only; audio output not implemented",
+        status: MmioStatus::Implemented,
+        supported_mask: 0xFFFF,
+        note: "PSG L/R volume and channel panning",
     },
     GbaMmioSpec {
         start: 0x082,
         end: 0x083,
         name: "SOUNDCNT_H",
-        status: MmioStatus::Stub,
-        supported_mask: 0x0000,
-        note: "Direct Sound control stored only; audio mixing not implemented",
+        status: MmioStatus::Implemented,
+        supported_mask: 0xFFFF,
+        note: "PSG ratio, Direct Sound A/B volume, panning, timer select, and FIFO reset",
     },
     GbaMmioSpec {
         start: 0x084,
         end: 0x085,
         name: "SOUNDCNT_X",
-        status: MmioStatus::Stub,
-        supported_mask: 0x0000,
-        note: "master sound enable stored only; audio output not implemented",
+        status: MmioStatus::Implemented,
+        supported_mask: 0xFFFF,
+        note: "master sound enable and PSG channel active flags",
     },
     GbaMmioSpec {
         start: 0x088,
         end: 0x089,
         name: "SOUNDBIAS",
-        status: MmioStatus::Stub,
-        supported_mask: 0x0000,
-        note: "sound PWM bias stored only; audio output not implemented",
+        status: MmioStatus::Implemented,
+        supported_mask: 0xFFFF,
+        note: "sound PWM bias level and resolution mask",
     },
     GbaMmioSpec {
         start: 0x090,
         end: 0x09F,
         name: "WAVE_RAM",
-        status: MmioStatus::Stub,
-        supported_mask: 0x0000,
-        note: "PSG Ch3 wave pattern RAM stored only; audio output not implemented",
+        status: MmioStatus::Implemented,
+        supported_mask: 0xFFFF,
+        note: "dual-bank PSG Ch3 wave pattern RAM",
     },
     GbaMmioSpec {
         start: 0x0A0,
         end: 0x0A3,
         name: "FIFO_A",
-        status: MmioStatus::Stub,
-        supported_mask: 0x0000,
-        note: "Direct Sound FIFO A writes stored only; audio FIFO not implemented",
+        status: MmioStatus::Implemented,
+        supported_mask: 0xFFFF,
+        note: "Direct Sound FIFO A 32-byte ring buffer",
     },
     GbaMmioSpec {
         start: 0x0A4,
         end: 0x0A7,
         name: "FIFO_B",
-        status: MmioStatus::Stub,
-        supported_mask: 0x0000,
-        note: "Direct Sound FIFO B writes stored only; audio FIFO not implemented",
+        status: MmioStatus::Implemented,
+        supported_mask: 0xFFFF,
+        note: "Direct Sound FIFO B 32-byte ring buffer",
     },
     GbaMmioSpec {
         start: 0x0B0,
@@ -249,7 +249,7 @@ pub const GBA_MMIO_TABLE: &[GbaMmioSpec] = &[
         name: "DMA0-DMA3",
         status: MmioStatus::Partial,
         supported_mask: 0xFFFF,
-        note: "timings 0/1/2 implemented; start timing 3 (Special / Sound FIFO / Video Capture) missing",
+        note: "timings 0/1/2 and DMA1/2 timing 3 (Sound FIFO) implemented; DMA3 timing 3 (Video Capture) missing",
     },
     GbaMmioSpec {
         start: 0x100,
@@ -543,7 +543,8 @@ mod tests {
             }
             prev_end = Some(spec.end);
         }
-        assert_eq!(lookup_gba_mmio(0x84).unwrap().status, MmioStatus::Stub);
+        assert_eq!(lookup_gba_mmio(0x84).unwrap().status, MmioStatus::Implemented);
+        assert_eq!(lookup_gba_mmio(0x132).unwrap().status, MmioStatus::Stub);
         assert_eq!(lookup_gba_mmio(0x140).unwrap().status, MmioStatus::Missing);
         assert!(is_agbprint_addr(0x09FE_2000));
         assert!(is_agbprint_addr(0x09FF_F780));

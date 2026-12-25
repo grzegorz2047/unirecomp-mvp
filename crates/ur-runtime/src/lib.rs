@@ -22,10 +22,12 @@ pub use oracle::{
     OracleState, RecordedOracleData, RegDiff, StepCompareReport, StepMismatch, StepOneResult,
     StepSnapshot, RAM_REGION_SPECS,
 };
+pub use platform::gba_audio::AudioSummary;
 pub use platform::gba_clock::{
     GBA_AUDIO_SAMPLE_RATE_HZ, GBA_CPU_HZ, GBA_CYCLES_PER_AUDIO_SAMPLE, GBA_CYCLES_PER_FRAME,
-    GBA_CYCLES_PER_HBLANK, GBA_CYCLES_PER_HVISIBLE, GBA_CYCLES_PER_SCANLINE, GBA_CYCLES_PER_STEP,
-    GBA_MAX_BLOCK_CYCLES, GBA_TOTAL_SCANLINES, GBA_VBLANK_START_CYCLE, GBA_VISIBLE_SCANLINES,
+    GBA_CYCLES_PER_FRAME_SEQ, GBA_CYCLES_PER_HBLANK, GBA_CYCLES_PER_HVISIBLE,
+    GBA_CYCLES_PER_SCANLINE, GBA_CYCLES_PER_STEP, GBA_MAX_BLOCK_CYCLES, GBA_TOTAL_SCANLINES,
+    GBA_VBLANK_START_CYCLE, GBA_VISIBLE_SCANLINES,
 };
 pub use platform::gba_mmio::{MmioStatus, TEST_TRAP_MMIO_0, TEST_TRAP_MMIO_1, TEST_TRAP_SWI};
 pub use stop_analysis::{LoopInsn, LoopReadObservation, StopAnalysis, StopCategory};
@@ -402,18 +404,23 @@ mod tests {
         gba.write_mem(0x0800_0104, TEST_TRAP_MMIO_0, Width::W16, 0x40);
         assert!(gba.traps.iter().any(|t| t.symbol_hint.contains("UR_TEST_TRAP_0")));
 
-        // Audio writes are stubbed (no trap, recorded as Stub gap)
+        // Audio writes are now Implemented (no trap, no Stub/Missing gap)
         gba.write_mem(0x0800_0110, 0x0400_0084, Width::W16, 0x008F);
         gba.write_mem(0x0800_0114, 0x0400_00A0, Width::W32, 0x1122_3344);
-        // PPU window / mosaic / alpha blend / DISPCNT WIN0 are now Implemented (no Stub/Partial gap)
+        // KEYCNT (0x0400_0132) remains Stub (no trap, recorded as Stub gap)
+        gba.write_mem(0x0800_0116, 0x0400_0132, Width::W16, 0x4001);
+        // PPU window / mosaic / alpha blend / DISPCNT WIN0 are Implemented (no Stub/Partial gap)
         gba.write_mem(0x0800_0118, 0x0400_0040, Width::W16, 0x1020);
         gba.write_mem(0x0800_011C, 0x0400_004C, Width::W16, 0x0022);
         gba.write_mem(0x0800_0120, 0x0400_0052, Width::W16, 0x0808);
         gba.write_mem(0x0800_0124, 0x0400_0000, Width::W16, 0x2403);
         // Mode 5 (0x0005) remains Partial on DISPCNT
         gba.write_mem(0x0800_0128, 0x0400_0000, Width::W16, 0x0005);
-        // DMA1 timing 3 (Sound FIFO) is Missing trap + gap
+        // DMA1 timing 3 targeting FIFO_A (0x0400_00A0) is Implemented (no trap, no Missing gap)
+        gba.write_mem(0x0800_012C, 0x0400_00C0, Width::W32, 0x0400_00A0);
         gba.write_mem(0x0800_0130, 0x0400_00C4, Width::W32, 0xB600_0001);
+        // DMA3 timing 3 (Video Capture) remains Missing trap + gap
+        gba.write_mem(0x0800_0134, 0x0400_00DC, Width::W32, 0xB600_0001);
         // AGBPrint debug writes are Ignored (no trap!)
         gba.write_mem(0x0800_0140, 0x09FE_2000, Width::W16, 0x0041);
         gba.write_mem(0x0800_0144, 0x09FF_F780, Width::W16, 0x0001);
@@ -421,17 +428,20 @@ mod tests {
         let _ = gba.read_mem(0x0800_0150, 0x0100_0000, Width::W32);
 
         let gaps = gba.finalize_gaps(&[]);
-        assert!(gaps.iter().any(|g| g.status == MmioStatus::Stub && g.address_or_id == 0x0400_0084));
-        assert!(gaps.iter().any(|g| g.status == MmioStatus::Stub && g.address_or_id == 0x0400_00A0));
+        assert!(!gaps.iter().any(|g| g.address_or_id == 0x0400_0084));
+        assert!(!gaps.iter().any(|g| g.address_or_id == 0x0400_00A0));
+        assert!(!gaps.iter().any(|g| g.address_or_id == 0x0400_00C6));
+        assert!(gaps.iter().any(|g| g.status == MmioStatus::Stub && g.address_or_id == 0x0400_0132));
         assert!(!gaps.iter().any(|g| g.address_or_id == 0x0400_0040));
         assert!(!gaps.iter().any(|g| g.address_or_id == 0x0400_004C));
         assert!(!gaps.iter().any(|g| g.address_or_id == 0x0400_0052));
         assert!(gaps.iter().any(|g| g.status == MmioStatus::Partial && g.address_or_id == 0x0400_0000));
-        assert!(gaps.iter().any(|g| g.status == MmioStatus::Missing && g.category == "dma" && g.address_or_id == 0x0400_00C6));
+        assert!(gaps.iter().any(|g| g.status == MmioStatus::Missing && g.category == "dma" && g.address_or_id == 0x0400_00DE));
         assert!(gaps.iter().any(|g| g.status == MmioStatus::Ignored && g.category == "debug_io" && g.address_or_id == 0x09FE_2000));
         assert!(gaps.iter().any(|g| g.status == MmioStatus::Ignored && g.category == "debug_io" && g.address_or_id == 0x09FF_F780));
         assert!(gaps.iter().any(|g| g.status == MmioStatus::Missing && g.category == "memory" && g.address_or_id == 0x0100_0000));
-        assert!(gba.traps.iter().any(|t| t.access == "dma_timing_3" && t.address_or_id == 0x0400_00C6));
+        assert!(!gba.traps.iter().any(|t| t.address_or_id == 0x0400_00C6));
+        assert!(gba.traps.iter().any(|t| t.access == "dma_timing_3" && t.address_or_id == 0x0400_00DE));
         assert!(gba.traps.iter().any(|t| t.kind == TrapKind::UnmappedMemory && t.address_or_id == 0x0100_0000));
         assert!(!gba.traps.iter().any(|t| t.address_or_id == 0x09FE_2000 || t.address_or_id == 0x09FF_F780));
     }
@@ -463,5 +473,146 @@ mod tests {
         gba.write_mem(0, 0x0400_0052, Width::W16, 0x1010);
         let fb_sat = gba.render_framebuffer();
         assert_eq!(&fb_sat.rgb[0..3], &[255, 255, 0]);
+    }
+
+    #[test]
+    fn gba_direct_sound_fifo_dma1_and_dma2_pcm_synthesis_and_panning() {
+        use crate::platform::gba::GbaPlatform;
+        use ur_ir::Width;
+
+        let mut gba = GbaPlatform::new(vec![0u8; 256]);
+        gba.audio.capture_pcm = true;
+        // Source words: FIFO A = +64 (0x40), FIFO B = -32 (0xE0)
+        for i in 0..8u64 {
+            gba.write_mem(0, 0x0200_0000 + i * 4, Width::W32, 0x4040_4040);
+            gba.write_mem(0, 0x0200_0100 + i * 4, Width::W32, 0xE0E0_E0E0);
+        }
+        gba.write_mem(0, 0x0400_0084, Width::W16, 0x0080); // master enable
+        // SOUNDCNT_H: FIFO A 100% (bit 2), L only (bit 9), Timer 0 (bit 10=0), reset (bit 11);
+        //             FIFO B 50% (bit 3=0), R only (bit 12), Timer 1 (bit 14=1), reset (bit 15).
+        gba.write_mem(0, 0x0400_0082, Width::W16, 0xDA04);
+        assert_eq!(gba.read_mem(0, 0x0400_0082, Width::W16), 0x5204);
+
+        gba.write_mem(0, 0x0400_00BC, Width::W32, 0x0200_0000);
+        gba.write_mem(0, 0x0400_00C0, Width::W32, 0x0400_00A0);
+        gba.write_mem(0, 0x0400_00C4, Width::W32, 0xB600_0001); // DMA1 timing 3 repeat
+
+        gba.write_mem(0, 0x0400_00C8, Width::W32, 0x0200_0100);
+        gba.write_mem(0, 0x0400_00CC, Width::W32, 0x0400_00A4);
+        gba.write_mem(0, 0x0400_00D0, Width::W32, 0xB600_0001); // DMA2 timing 3 repeat
+
+        // TM0 and TM1 reload = 0xFE00 (512 cycles per sample)
+        gba.write_mem(0, 0x0400_0100, Width::W32, 0x0080_FE00);
+        gba.write_mem(0, 0x0400_0104, Width::W32, 0x0080_FE00);
+
+        // Advance 2 samples (1024 cycles)
+        gba.advance_cycles(1024);
+        // Sample 0: FIFO empty (0<=16) -> refill #1 (len=16, latched=0).
+        // Sample 1: pops +64/-32 (len=15<=16) -> refill #2 (len=31, latched=+64/-32).
+        assert_eq!(gba.audio.fifo[0].dma_refills, 2);
+        assert_eq!(gba.audio.fifo[1].dma_refills, 2);
+        assert_eq!(gba.audio.captured_pcm[0..2], [0, 0]);
+        assert_eq!(gba.audio.captured_pcm[2..4], [64 * 4 * 64, -32 * 2 * 64]); // L=+16384, R=-4096
+
+        // Verify saturation clamping at [-32768, +32704]
+        gba.write_mem(0, 0x0400_0082, Width::W16, 0x8B04); // reset FIFO A/B, A 100% L+R
+        gba.write_mem(0, 0x0400_00A0, Width::W32, 0x7F7F_7F7F); // +127 * 4 = +508 -> +512 = 1020; + bias 0x03FF clamps
+        gba.write_mem(0, 0x0400_00A4, Width::W32, 0x7F7F_7F7F);
+        gba.write_mem(0, 0x0400_0082, Width::W16, 0x730C); // A & B 100% L+R -> +1016 > 511 -> clamp 0x3FF -> +32704
+        gba.advance_cycles(512);
+        let len = gba.audio.captured_pcm.len();
+        assert_eq!(gba.audio.captured_pcm[len - 2], 32704);
+        assert_eq!(gba.audio.captured_pcm[len - 1], 32704);
+
+        gba.write_mem(0, 0x0400_00A0, Width::W32, 0x8080_8080); // -128 * 4 * 2 = -1024 -> clamp 0 -> -32768
+        gba.write_mem(0, 0x0400_00A4, Width::W32, 0x8080_8080);
+        gba.write_mem(0, 0x0400_0082, Width::W16, 0xFB0C); // reset A/B and refill below
+        gba.write_mem(0, 0x0400_00A0, Width::W32, 0x8080_8080);
+        gba.write_mem(0, 0x0400_00A4, Width::W32, 0x8080_8080);
+        gba.advance_cycles(512);
+        let len2 = gba.audio.captured_pcm.len();
+        assert_eq!(gba.audio.captured_pcm[len2 - 2], -32768);
+        assert_eq!(gba.audio.captured_pcm[len2 - 1], -32768);
+    }
+
+    #[test]
+    fn gba_psg_ch1_ch2_ch3_ch4_synthesize_non_silent_waveforms_and_silence_when_disabled() {
+        use crate::platform::gba::GbaPlatform;
+        use ur_ir::Width;
+
+        let check_channel = |setup: &dyn Fn(&mut GbaPlatform)| {
+            let mut gba = GbaPlatform::new(vec![0u8; 256]);
+            gba.audio.capture_pcm = true;
+            gba.write_mem(0, 0x0400_0084, Width::W16, 0x0080);
+            gba.write_mem(0, 0x0400_0080, Width::W16, 0xFF77);
+            gba.write_mem(0, 0x0400_0082, Width::W16, 0x0002); // PSG 100%
+            setup(&mut gba);
+            gba.advance_cycles(64 * 512);
+            let min = *gba.audio.captured_pcm.iter().min().unwrap();
+            let max = *gba.audio.captured_pcm.iter().max().unwrap();
+            assert!(min < 0 && max > 0, "expected oscillating PCM, got min={min} max={max}");
+        };
+
+        // Ch1 pulse
+        check_channel(&|g| {
+            g.write_mem(0, 0x0400_0060, Width::W16, 0x0000);
+            g.write_mem(0, 0x0400_0062, Width::W16, 0xF080);
+            g.write_mem(0, 0x0400_0064, Width::W16, 0x8700);
+        });
+        // Ch2 pulse
+        check_channel(&|g| {
+            g.write_mem(0, 0x0400_0068, Width::W16, 0xF080);
+            g.write_mem(0, 0x0400_006C, Width::W16, 0x8700);
+        });
+        // Ch3 wave (dual-bank 64-sample mode, 75% forced volume)
+        check_channel(&|g| {
+            g.write_mem(0, 0x0400_0070, Width::W16, 0x0000);
+            g.write_mem(0, 0x0400_0090, Width::W32, 0x0F0F_0F0F);
+            g.write_mem(0, 0x0400_0070, Width::W16, 0x0040);
+            g.write_mem(0, 0x0400_0090, Width::W32, 0xF0F0_F0F0);
+            g.write_mem(0, 0x0400_0070, Width::W16, 0x00E0); // DAC on, bank 1, 64-sample
+            g.write_mem(0, 0x0400_0072, Width::W16, 0x8000); // 75% vol
+            g.write_mem(0, 0x0400_0074, Width::W16, 0x8700);
+        });
+        // Ch4 noise (7-bit LFSR)
+        check_channel(&|g| {
+            g.write_mem(0, 0x0400_0078, Width::W16, 0xF000);
+            g.write_mem(0, 0x0400_007C, Width::W16, 0x8019); // 7-bit, ratio=1, shift=1
+        });
+
+        // Master disable produces exact zero samples
+        let mut gba = GbaPlatform::new(vec![0u8; 256]);
+        gba.audio.capture_pcm = true;
+        gba.advance_cycles(16 * 512);
+        assert!(gba.audio.captured_pcm.iter().all(|&s| s == 0));
+        assert_eq!(gba.audio_summary().non_silent_samples, 0);
+    }
+
+    #[test]
+    fn gba_audio_swi_register_ram_reset_resets_audio_state() {
+        use crate::cpu::CpuState;
+        use crate::platform::gba::GbaPlatform;
+        use ur_ir::{Arch, Width};
+
+        let mut gba = GbaPlatform::new(vec![0u8; 256]);
+        let mut cpu = CpuState::new(Arch::Arm7Tdmi, 0x0800_0000);
+        gba.write_mem(0, 0x0400_0084, Width::W16, 0x0080);
+        gba.write_mem(0, 0x0400_0080, Width::W16, 0xFF77);
+        gba.write_mem(0, 0x0400_0088, Width::W16, 0x4200);
+        gba.write_mem(0, 0x0400_0090, Width::W32, 0xDEAD_BEEF);
+        gba.write_mem(0, 0x0400_00A0, Width::W32, 0x1122_3344);
+        gba.write_mem(0, 0x0400_0068, Width::W16, 0xF080);
+        gba.write_mem(0, 0x0400_006C, Width::W16, 0x8400);
+        assert!(gba.audio.master_enable);
+        assert_eq!(gba.audio.fifo[0].len(), 4);
+
+        cpu.gpr[0] = 0x40; // Reset sound registers
+        gba.handle_swi(0x0800_0000, 0x01, &mut cpu, 2);
+        assert!(!gba.audio.master_enable);
+        assert!(gba.audio.fifo[0].is_empty());
+        assert_eq!(gba.read_mem(0, 0x0400_0080, Width::W16), 0x0000);
+        assert_eq!(gba.read_mem(0, 0x0400_0084, Width::W16), 0x0000);
+        assert_eq!(gba.read_mem(0, 0x0400_0088, Width::W16), 0x0200);
+        assert_eq!(gba.read_mem(0, 0x0400_0090, Width::W32), 0x0000_0000);
     }
 }

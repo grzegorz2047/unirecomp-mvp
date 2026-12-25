@@ -961,3 +961,278 @@ fn mgba_ppu_mosaic_bg_and_obj_match_real_mgba() {
     verify_ppu_rom_mgba_and_all_backends("ppu_mosaic", rom);
 }
 
+impl ArmAsm {
+    fn beq_to(&mut self, target_idx: usize) {
+        let off = (target_idx as i32) - (self.code.len() as i32 + 2);
+        self.code.push(0x0A00_0000 | ((off as u32) & 0x00FF_FFFF));
+    }
+
+    fn read16_store(&mut self, addr: u32, dst: u32) {
+        self.ldr_lit(0, addr);
+        self.code.push(0xE1D0_10B0); // ldrh r1, [r0]
+        self.ldr_lit(2, dst);
+        self.code.push(0xE1C2_10B0); // strh r1, [r2]
+    }
+
+    fn read32_store(&mut self, addr: u32, dst: u32) {
+        self.ldr_lit(0, addr);
+        self.code.push(0xE590_1000); // ldr r1, [r0]
+        self.ldr_lit(2, dst);
+        self.code.push(0xE582_1000); // str r1, [r2]
+    }
+
+    fn clear_regs_and_flags(&mut self) {
+        self.code.push(0xE3A0_0000); // mov r0, #0
+        self.code.push(0xE3A0_1000); // mov r1, #0
+        self.code.push(0xE3A0_2000); // mov r2, #0
+        self.code.push(0xE3A0_3000); // mov r3, #0
+        self.code.push(0xE3A0_4000); // mov r4, #0
+        self.code.push(0xE050_0000); // subs r0, r0, r0 (N=0, Z=1, C=1, V=0)
+    }
+}
+
+fn verify_audio_rom_mgba_and_all_backends(
+    name: &str,
+    rom: Vec<u8>,
+    watches: &[MemoryWatch],
+    expect_dma_a_refills: Option<u64>,
+) {
+    // 1. Compare registers, CPSR, RAM regions, watched bytes, and framebuffer against real mGBA 0.10.2
+    let mut oracle = LibMgbaOracle::spawn(&rom, None).expect("spawn libmgba for audio test");
+    let rep = compare_checkpoint_frame(&rom, &mut oracle, 5, 500_000, watches, 0, 0)
+        .expect("checkpoint frame 5 comparison");
+    assert!(
+        rep.passed,
+        "{name}: mismatch vs real mGBA 0.10.2:\n{}",
+        rep.format_markdown()
+    );
+
+    // 2. Interpreter / Native x86-64 JIT / ISO C11 AOT parity (including audio PCM SHA-256 & FIFO refills)
+    let target = load_bytes(&format!("mem://{name}.gba"), &format!("{name}.gba"), "gba", rom)
+        .expect("load audio test ROM");
+    let cfg = RunConfig {
+        max_steps: 90_000,
+        max_frames: 10,
+        ..RunConfig::default()
+    };
+    let (interp, interp_fb) = run_target(&target, &cfg).expect("interpreter audio run");
+    let (jit, jit_fb) = run_target_jit(&target, &cfg).expect("JIT audio run");
+    assert!(interp.traps.is_empty(), "{name}: unexpected interp traps: {:?}", interp.traps);
+    assert!(jit.traps.is_empty(), "{name}: unexpected jit traps: {:?}", jit.traps);
+    assert_eq!(interp.steps_executed, jit.steps_executed, "{name}: interp vs jit steps");
+    assert_eq!(interp.ram_sha256, jit.ram_sha256, "{name}: interp vs jit ram_sha256");
+    assert_eq!(
+        interp_fb.expect("interp fb").sha256_hex(),
+        jit_fb.expect("jit fb").sha256_hex(),
+        "{name}: interp vs jit FB SHA-256"
+    );
+    let ia = interp.audio.as_ref().expect("interp audio summary");
+    let ja = jit.audio.as_ref().expect("jit audio summary");
+    assert_eq!(ia, ja, "{name}: interp vs jit audio summary mismatch");
+    assert!(ia.non_silent_samples > 0, "{name}: expected non-silent PCM samples, got {ia:?}");
+    assert!(ia.peak_abs > 0, "{name}: expected peak_abs > 0, got {ia:?}");
+    if let Some(expected_refills) = expect_dma_a_refills {
+        assert_eq!(
+            ia.dma_fifo_a_refills, expected_refills,
+            "{name}: expected {expected_refills} DMA FIFO A refills, got {ia:?}"
+        );
+    }
+
+    let out_dir = unique_temp_dir(name);
+    let opts = RecompileOptions {
+        out_dir: out_dir.clone(),
+        build: true,
+        backend: RecompileBackend::C11,
+        trace_guided: true,
+        trace_max_steps: Some(cfg.max_steps),
+        trace_max_frames: Some(cfg.max_frames),
+        ..RecompileOptions::default()
+    };
+    let rec = recompile_target(&target, &opts).expect("AOT C11 audio recompile");
+    let bin = rec.binary_path.as_deref().expect("AOT binary missing");
+    let diff = verify_aot_against_interpreter(&target, bin, &cfg).expect("AOT audio verify");
+    let _ = fs::remove_dir_all(&out_dir);
+    assert!(
+        diff.passed && diff.ram_sha_match && diff.fb_sha_match && diff.audio_sha_match && diff.traps_match,
+        "{name}: AOT C11 mismatch vs interpreter: {:?}",
+        diff.mismatches
+    );
+}
+
+#[test]
+fn mgba_audio_dma1_sound_fifo_irq_and_repeat_match_real_mgba() {
+    if !require_libmgba() {
+        return;
+    }
+    let mut a = ArmAsm::new();
+    a.write16(0x0400_0000, 0x0080); // DISPCNT forced blank (matches mGBA skipBios boot default)
+    // Prepare non-zero PCM source words in EWRAM 0x0200_1000..0x0200_1080
+    a.fill_words(0x0200_1000, 0x4020_1008, 32);
+
+    // Phase A (Repeat=1): enable audio, FIFO A = Timer 0 + L/R + 100% + reset
+    a.write16(0x0400_0084, 0x0080); // SOUNDCNT_X
+    a.write16(0x0400_0082, 0x0B04); // SOUNDCNT_H
+    a.write32(0x0400_00BC, 0x0200_1000); // DMA1SAD
+    a.write32(0x0400_00C0, 0x0400_00A0); // DMA1DAD = FIFO_A
+    // word32=0, dst_ctrl=0, repeat=1, timing=3, irq=1, en=1 -> hardware latches 0xF640
+    a.write32(0x0400_00C4, 0xF200_0001);
+    a.read16_store(0x0400_00C6, 0x0200_0000);
+    a.write16(0x0400_0202, 0xFFFF); // clear IF
+    a.write32(0x0400_0100, 0x0080_FC00); // start TM0 (1024-cycle period)
+
+    // Poll IF bit 9 (DMA1 IRQ = 0x0200) 4 times, acking each time
+    a.ldr_lit(0, 0x0400_0202);
+    a.ldr_lit(2, 0x0200);
+    a.ldr_lit(3, 4);
+    a.ldr_lit(4, 0); // counted IRQs
+    let poll_a = a.code.len();
+    a.code.push(0xE1D0_10B0); // ldrh r1, [r0]
+    a.code.push(0xE111_0002); // tst r1, r2
+    a.beq_to(poll_a);
+    a.code.push(0xE1C0_20B0); // strh r2, [r0] (ack IF bit 9)
+    a.code.push(0xE284_4001); // add r4, r4, #1
+    a.code.push(0xE253_3001); // subs r3, r3, #1
+    a.bne_to(poll_a);
+    a.ldr_lit(0, 0x0200_0004);
+    a.code.push(0xE580_4000); // str r4, [r0]
+
+    a.write32(0x0400_0100, 0x0000_0000); // stop TM0
+    a.write16(0x0400_00C6, 0x0000); // disable DMA1
+
+    // Phase B (Repeat=0): reset FIFO A, arm DMA1 with Repeat=0, fire once, check enable cleared
+    a.write16(0x0400_0082, 0x0B04);
+    a.write32(0x0400_00BC, 0x0200_1000);
+    a.write32(0x0400_00C0, 0x0400_00A0);
+    a.write32(0x0400_00C4, 0xF400_0001); // Repeat=0
+    a.write16(0x0400_0202, 0xFFFF);
+    a.write32(0x0400_0100, 0x0080_FC00);
+    a.ldr_lit(0, 0x0400_0202);
+    a.ldr_lit(2, 0x0200);
+    let poll_b = a.code.len();
+    a.code.push(0xE1D0_10B0); // ldrh r1, [r0]
+    a.code.push(0xE111_0002); // tst r1, r2
+    a.beq_to(poll_b);
+    a.code.push(0xE001_1002); // and r1, r1, r2
+    a.ldr_lit(3, 0x0200_0008);
+    a.code.push(0xE583_1000); // str r1, [r3]
+    a.write32(0x0400_0100, 0x0000_0000); // stop TM0
+    a.read16_store(0x0400_00C6, 0x0200_000C); // expect 0x7440 (en cleared)
+
+    // Phase C (Master audio off): DMA1 must not fire while SOUNDCNT_X bit 7 == 0
+    a.write16(0x0400_0084, 0x0000);
+    a.write32(0x0400_00C4, 0xF600_0001);
+    a.write16(0x0400_0202, 0xFFFF);
+    a.write32(0x0400_0100, 0x0080_FC00);
+    a.ldr_lit(3, 2000);
+    let wait_c = a.code.len();
+    a.code.push(0xE253_3001); // subs r3, r3, #1
+    a.bne_to(wait_c);
+    a.write32(0x0400_0100, 0x0000_0000);
+    a.write16(0x0400_00C6, 0x0000);
+    a.ldr_lit(0, 0x0400_0202);
+    a.code.push(0xE1D0_10B0);
+    a.ldr_lit(2, 0x0200);
+    a.code.push(0xE001_1002); // and r1, r1, r2
+    a.ldr_lit(3, 0x0200_0010);
+    a.code.push(0xE583_1000);
+
+    // Re-enable master audio, mark completion, normalize regs/flags, halt loop
+    a.write16(0x0400_0084, 0x0080);
+    a.write32(0x0200_0014, 0xCAFE_BABE);
+    a.clear_regs_and_flags();
+
+    let rom = a.finish_b_self(b"DMAAUDIO");
+    let watches = [MemoryWatch::parse("0x02000000:24").unwrap()];
+    verify_audio_rom_mgba_and_all_backends("audio_dma1_fifo", rom, &watches, Some(5));
+}
+
+#[test]
+fn mgba_audio_psg_registers_waveram_length_sweep_and_disable_match_real_mgba() {
+    if !require_libmgba() {
+        return;
+    }
+    let mut a = ArmAsm::new();
+    a.write16(0x0400_0000, 0x0080); // DISPCNT forced blank (matches mGBA skipBios boot default)
+    a.write16(0x0400_0084, 0x0080); // SOUNDCNT_X master enable
+    // Register readback masks
+    a.write16(0x0400_0082, 0xFFFF);
+    a.read16_store(0x0400_0082, 0x0200_0000); // expect 0x770F
+    a.write16(0x0400_0088, 0xFFFF);
+    a.read16_store(0x0400_0088, 0x0200_0002); // expect 0xC3FE
+    a.write16(0x0400_0080, 0xFFFF);
+    a.read16_store(0x0400_0080, 0x0200_0004); // expect 0xFF77
+
+    // Dual-bank WAVE_RAM read/write through bank switching
+    a.write16(0x0400_0070, 0x0000); // bank=0 playing -> CPU writes bank 1
+    a.write32(0x0400_0090, 0x1122_3344);
+    a.write16(0x0400_0070, 0x0040); // bank=1 playing -> CPU writes bank 0
+    a.write32(0x0400_0090, 0xAABB_CCDD);
+    a.read32_store(0x0400_0090, 0x0200_0008); // bank 0 = 0xAABBCCDD
+    a.write16(0x0400_0070, 0x0000);
+    a.read32_store(0x0400_0090, 0x0200_000C); // bank 1 = 0x11223344
+
+    // Trigger Ch1 (length=63 + stop), Ch2, Ch3, Ch4 -> SOUNDCNT_X == 0x008F
+    a.write16(0x0400_0060, 0x0000);
+    a.write16(0x0400_0062, 0xF0BF);
+    a.write16(0x0400_0064, 0xC400);
+    a.write16(0x0400_0068, 0xF080);
+    a.write16(0x0400_006C, 0x8400);
+    a.write16(0x0400_0070, 0x0080);
+    a.write16(0x0400_0072, 0x2000);
+    a.write16(0x0400_0074, 0x8400);
+    a.write16(0x0400_0078, 0xF000);
+    a.write16(0x0400_007C, 0x8000);
+    a.read16_store(0x0400_0084, 0x0200_0010); // expect 0x008F
+
+    // Poll SOUNDCNT_X until Ch1 length expires (bit 0 clears -> 0x008E)
+    a.ldr_lit(0, 0x0400_0084);
+    a.ldr_lit(2, 0x0001);
+    let poll_len = a.code.len();
+    a.code.push(0xE1D0_10B0);
+    a.code.push(0xE111_0002); // tst r1, #1
+    a.bne_to(poll_len);
+    a.ldr_lit(3, 0x0200_0012);
+    a.code.push(0xE1C3_10B0);
+
+    // Ch1 immediate sweep overflow disables Ch1 on trigger
+    a.write16(0x0400_0060, 0x0011); // time=1, inc, shift=1
+    a.write16(0x0400_0062, 0xF080);
+    a.write16(0x0400_0064, 0x8600); // 1536 + 768 = 2304 > 2047 -> overflow!
+    a.read16_store(0x0400_0084, 0x0200_0014); // expect 0x008E
+
+    // Ch1 deferred sweep overflow: active right after trigger, disables on sweep tick
+    a.write16(0x0400_0064, 0x8480); // 1152 + 576 = 1728 OK, next tick +864 = 2592 > 2047!
+    a.read16_store(0x0400_0084, 0x0200_0016); // expect 0x008F
+    a.ldr_lit(0, 0x0400_0084);
+    a.ldr_lit(2, 0x0001);
+    let poll_swp = a.code.len();
+    a.code.push(0xE1D0_10B0);
+    a.code.push(0xE111_0002);
+    a.bne_to(poll_swp);
+    a.ldr_lit(3, 0x0200_0018);
+    a.code.push(0xE1C3_10B0);
+
+    // Master disable test: clears 0x60..=0x82, ignores writes to 0x80, keeps SOUNDCNT_H high byte & SOUNDBIAS
+    a.write16(0x0400_0082, 0x770F);
+    a.write16(0x0400_0088, 0x4200);
+    a.write16(0x0400_0084, 0x0000);
+    a.write16(0x0400_0080, 0x1234); // ignored while master off
+    a.read16_store(0x0400_0084, 0x0200_001A); // expect 0x0000
+    a.read16_store(0x0400_0080, 0x0200_001C); // expect 0x0000
+    a.read16_store(0x0400_0082, 0x0200_001E); // expect 0x7700
+    a.read16_store(0x0400_0088, 0x0200_0020); // expect 0x4200
+
+    // Re-enable audio and play Ch2 for non-silent PCM synthesis
+    a.write16(0x0400_0084, 0x0080);
+    a.write16(0x0400_0088, 0x0200);
+    a.write16(0x0400_0080, 0x2277);
+    a.write16(0x0400_0082, 0x0002);
+    a.write16(0x0400_0068, 0xF080);
+    a.write16(0x0400_006C, 0x8400);
+    a.write32(0x0200_0024, 0x5053_4731);
+    a.clear_regs_and_flags();
+
+    let rom = a.finish_b_self(b"PSGAUDIO");
+    let watches = [MemoryWatch::parse("0x02000000:40").unwrap()];
+    verify_audio_rom_mgba_and_all_backends("audio_psg", rom, &watches, None);
+}

@@ -257,12 +257,16 @@ mod tests {
             c.push(0);
         };
 
-        // AGBPrint debug write (ignored), Audio SOUNDCNT_X write (stub), DMA1 timing 3 (missing), unmapped read (missing)
+        // AGBPrint debug write (ignored), Audio SOUNDCNT_X write (now implemented), KEYCNT write (stub),
+        // DMA1 timing 3 non-FIFO (missing), unmapped read (missing)
         ldr_lit(&mut code, &mut fixups, &mut lits, 0, 0x09FE_2000);
         code.push(0xE3A0_1041);
         code.push(0xE1C0_10B0);
         ldr_lit(&mut code, &mut fixups, &mut lits, 0, 0x0400_0084);
         code.push(0xE3A0_108F);
+        code.push(0xE1C0_10B0);
+        ldr_lit(&mut code, &mut fixups, &mut lits, 0, 0x0400_0132);
+        ldr_lit(&mut code, &mut fixups, &mut lits, 1, 0x4001);
         code.push(0xE1C0_10B0);
         ldr_lit(&mut code, &mut fixups, &mut lits, 0, 0x0400_00C4);
         ldr_lit(&mut code, &mut fixups, &mut lits, 1, 0xB600_0001);
@@ -336,15 +340,18 @@ mod tests {
         assert!(interp_chk.detail.contains("gaps="));
 
         let md = &bundle.prompt_md;
-        assert!(md.contains("## 5b. Hardware Gaps"), "missing Section 5b:\n{md}");
-        assert!(md.contains("SOUNDCNT_X") && md.contains("`stub`"));
-        assert!(md.contains("DMA1CNT_H") && md.contains("timing 3") && md.contains("`missing`"));
-        assert!(md.contains("0x1000000") && md.contains("Unmapped GBA bus read"));
-        assert!(md.contains("Ignored / Low-Impact Accesses") && md.contains("AGBPrint"));
+        let sec5b_start = md.find("## 5b. Hardware Gaps").expect("missing Section 5b");
+        let sec6_start = md.find("## 6. Shim Traps").expect("missing Section 6");
+        let sec5b = &md[sec5b_start..sec6_start];
+        assert!(!sec5b.contains("SOUNDCNT_X"), "implemented SOUNDCNT_X must not appear in Section 5b:\n{sec5b}");
+        assert!(sec5b.contains("KEYCNT") && sec5b.contains("`stub`"));
+        assert!(sec5b.contains("DMA1CNT_H") && sec5b.contains("timing 3") && sec5b.contains("`missing`"));
+        assert!(sec5b.contains("0x1000000") && sec5b.contains("Unmapped GBA bus read"));
+        assert!(sec5b.contains("Ignored / Low-Impact Accesses") && sec5b.contains("AGBPrint"));
 
-        let pos_blocker = md.find("JOYSTAT_BLOCKER").expect("JOYSTAT_BLOCKER present");
-        let pos_audio = md.find("SOUNDCNT_X").expect("SOUNDCNT_X present");
-        assert!(pos_blocker < pos_audio, "loop_blocker must sort before stub/audio gap");
+        let pos_blocker = sec5b.find("JOYSTAT_BLOCKER").expect("JOYSTAT_BLOCKER present");
+        let pos_stub = sec5b.find("KEYCNT").expect("KEYCNT present");
+        assert!(pos_blocker < pos_stub, "loop_blocker must sort before stub gap");
 
         let hw_arr = bundle.json.get("hardware_gaps").and_then(|v| v.as_array()).unwrap();
         let ign_arr = bundle.json.get("ignored_accesses").and_then(|v| v.as_array()).unwrap();

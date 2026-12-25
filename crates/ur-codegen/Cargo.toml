@@ -7,4 +7,5 @@ license.workspace = true
 [dependencies]
 ur-core = { path = "../ur-core" }
 ur-ir = { path = "../ur-ir" }
+ur-lifter = { path = "../ur-lifter" }
 ur-runtime = { path = "../ur-runtime" }

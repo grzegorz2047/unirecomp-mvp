@@ -12,11 +12,29 @@ use ur_ir::{AluOp, Arch, BranchTarget, Cond, IrBlock, IrOp, IrProgram, Operand, 
 const PT_LOAD: u32 = 1;
 const DEFAULT_EMBED_LIMIT: usize = 256 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecompileBackend {
+    Auto,
+    C11,
+    NativeJit,
+}
+
+impl RecompileBackend {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RecompileBackend::Auto => "auto",
+            RecompileBackend::C11 => "c11",
+            RecompileBackend::NativeJit => "jit",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RecompileOptions {
     pub out_dir: PathBuf,
     pub max_insns: usize,
     pub build: bool,
+    pub backend: RecompileBackend,
     pub cc: Option<String>,
     pub abi_override: Option<String>,
     pub embed_limit_bytes: usize,
@@ -28,6 +46,7 @@ impl Default for RecompileOptions {
             out_dir: PathBuf::from("aot_out"),
             max_insns: 2000,
             build: false,
+            backend: RecompileBackend::Auto,
             cc: None,
             abi_override: None,
             embed_limit_bytes: DEFAULT_EMBED_LIMIT,

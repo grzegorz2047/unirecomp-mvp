@@ -896,6 +896,58 @@ static inline uint16_t ur_gba_apply_bldy(uint16_t c, uint16_t layer_bit, uint16_
     return (uint16_t)((r & 0x1Fu) | ((g & 0x1Fu) << 5) | ((b & 0x1Fu) << 10));
 }
 
+static inline uint16_t ur_gba_blend_alpha(uint16_t c1, uint16_t c2, uint16_t eva, uint16_t evb) {
+    uint32_t r = ((uint32_t)(c1 & 0x1Fu) * eva + (uint32_t)(c2 & 0x1Fu) * evb) / 16u;
+    uint32_t g = ((uint32_t)((c1 >> 5) & 0x1Fu) * eva + (uint32_t)((c2 >> 5) & 0x1Fu) * evb) / 16u;
+    uint32_t b = ((uint32_t)((c1 >> 10) & 0x1Fu) * eva + (uint32_t)((c2 >> 10) & 0x1Fu) * evb) / 16u;
+    if (r > 31u) r = 31u;
+    if (g > 31u) g = 31u;
+    if (b > 31u) b = 31u;
+    return (uint16_t)(r | (g << 5) | (b << 10));
+}
+
+static inline void ur_gba_normalize_win_range(uint16_t reg, uint32_t limit, uint32_t *out_start, uint32_t *out_end) {
+    uint32_t start = (uint32_t)((reg >> 8) & 0xFFu);
+    uint32_t end = (uint32_t)(reg & 0xFFu);
+    if (start > limit && start > end) start = 0u;
+    if (end > limit) {
+        end = limit;
+        if (start > limit) start = limit;
+    }
+    *out_start = start;
+    *out_end = end;
+}
+
+static inline bool ur_gba_in_win_range(uint32_t coord, uint32_t start, uint32_t end) {
+    return (start <= end) ? (coord >= start && coord < end) : (coord >= start || coord < end);
+}
+
+typedef struct {
+    uint16_t color;
+    uint8_t prio;
+    uint8_t semi_transparent;
+} UrObjPixel;
+
+typedef struct {
+    uint8_t idx;
+    uint8_t prio;
+    uint8_t kind; /* 0=regular, 1=affine, 2=mode3, 3=mode4 */
+    uint8_t is_8bpp;
+    uint8_t mosaic;
+    uint8_t wrap;
+    size_t char_base;
+    size_t screen_base;
+    uint32_t w_px;
+    uint32_t h_px;
+    uint32_t hofs;
+    uint32_t vofs;
+    size_t size_tiles;
+    int32_t size_px;
+    int32_t pa, pb, pc, pd;
+    int32_t ref_x, ref_y;
+    size_t page_off;
+} UrBgLayer;
+
 typedef struct {
     uint8_t ewram[256u * 1024u];
     uint8_t iwram[32u * 1024u];
@@ -1813,32 +1865,50 @@ static inline void ur_gba_set_px(UrFramebuffer *fb, uint32_t x, uint32_t y, uint
     fb->rgb[out + 2u] = (uint8_t)((b5 << 3) | (b5 >> 2));
 }
 
-static inline void ur_gba_render_objs(const UrGba *g, UrFramebuffer *fb, uint16_t dispcnt, uint16_t target_prio, uint16_t bldcnt, uint16_t evy) {
+static inline void ur_gba_build_obj_layers(
+    const UrGba *g,
+    uint16_t dispcnt,
+    uint16_t mode,
+    UrObjPixel *obj_layer,
+    uint8_t *objwin_mask,
+    int32_t obj_mh,
+    int32_t obj_mv
+) {
+    if (!obj_layer) return;
+    for (size_t k = 0; k < 240u * 160u; k++) {
+        obj_layer[k].color = 0u;
+        obj_layer[k].prio = 0xFFu;
+        obj_layer[k].semi_transparent = 0u;
+    }
     bool map_1d = (dispcnt & 0x0040u) != 0u;
     size_t obj_char_base = 0x10000u;
-    for (int i = 127; i >= 0; i--) {
+    for (int i = 0; i < 128; i++) {
         size_t base = (size_t)i * 8u;
-        uint16_t attr0 = (uint16_t)((uint16_t)g->oam[base] | ((uint16_t)g->oam[base + 1] << 8));
-        uint16_t attr1 = (uint16_t)((uint16_t)g->oam[base + 2] | ((uint16_t)g->oam[base + 3] << 8));
-        uint16_t attr2 = (uint16_t)((uint16_t)g->oam[base + 4] | ((uint16_t)g->oam[base + 5] << 8));
+        uint16_t attr0 = (uint16_t)((uint16_t)g->oam[base] | ((uint16_t)g->oam[base + 1u] << 8));
+        uint16_t attr1 = (uint16_t)((uint16_t)g->oam[base + 2u] | ((uint16_t)g->oam[base + 3u] << 8));
+        uint16_t attr2 = (uint16_t)((uint16_t)g->oam[base + 4u] | ((uint16_t)g->oam[base + 5u] << 8));
         if (((attr0 >> 8) & 3u) == 2u) continue;
-        if (((attr2 >> 10) & 3u) != target_prio) continue;
-        uint16_t shape = (attr0 >> 14) & 3u;
-        uint16_t size = (attr1 >> 14) & 3u;
-        uint32_t sw = 8u, sh = 8u;
+        uint16_t obj_mode = (uint16_t)((attr0 >> 10) & 3u);
+        if (obj_mode == 3u || (obj_mode == 2u && !objwin_mask)) continue;
+        size_t base_tile = (size_t)(attr2 & 0x03FFu);
+        if (mode >= 3u && base_tile < 512u) continue;
+        uint16_t shape = (uint16_t)((attr0 >> 14) & 3u);
+        uint16_t size = (uint16_t)((attr1 >> 14) & 3u);
+        int32_t sw = 8, sh = 8;
         if (shape == 0u) {
-            sw = sh = (8u << size);
+            sw = sh = (int32_t)(8u << size);
         } else if (shape == 1u) {
-            static const uint32_t W[4] = {16u, 32u, 32u, 64u};
-            static const uint32_t H[4] = {8u, 8u, 16u, 32u};
+            static const int32_t W[4] = {16, 32, 32, 64};
+            static const int32_t H[4] = {8, 8, 16, 32};
             sw = W[size]; sh = H[size];
         } else if (shape == 2u) {
-            static const uint32_t W[4] = {8u, 8u, 16u, 32u};
-            static const uint32_t H[4] = {16u, 32u, 32u, 64u};
+            static const int32_t W[4] = {8, 8, 16, 32};
+            static const int32_t H[4] = {16, 32, 32, 64};
             sw = W[size]; sh = H[size];
         } else {
             continue;
         }
+        bool is_mosaic = (attr0 & 0x1000u) != 0u;
         bool is_8bpp = (attr0 & 0x2000u) != 0u;
         int32_t obj_y = (int32_t)(attr0 & 0xFFu);
         if (obj_y >= 160) obj_y -= 256;
@@ -1846,21 +1916,42 @@ static inline void ur_gba_render_objs(const UrGba *g, UrFramebuffer *fb, uint16_
         if (obj_x >= 240) obj_x -= 512;
         bool hflip = (attr1 & 0x1000u) != 0u;
         bool vflip = (attr1 & 0x2000u) != 0u;
-        size_t base_tile = (size_t)(attr2 & 0x03FFu);
+        uint8_t prio = (uint8_t)((attr2 >> 10) & 3u);
         size_t pal_bank = (size_t)((attr2 >> 12) & 0xFu);
-        size_t tpr = (size_t)(sw / 8u);
-        for (uint32_t py = 0; py < sh; py++) {
-            int32_t dy = obj_y + (int32_t)py;
-            if (dy < 0 || dy >= 160) continue;
-            uint32_t sy_all = vflip ? (sh - 1u - py) : py;
-            size_t ty = (size_t)(sy_all / 8u);
-            size_t sy = (size_t)(sy_all % 8u);
-            for (uint32_t px = 0; px < sw; px++) {
-                int32_t dx = obj_x + (int32_t)px;
-                if (dx < 0 || dx >= 240) continue;
-                uint32_t sx_all = hflip ? (sw - 1u - px) : px;
-                size_t tx = (size_t)(sx_all / 8u);
-                size_t sx = (size_t)(sx_all % 8u);
+        size_t tpr = (size_t)(sw / 8);
+
+        int32_t y_min = (obj_y > 0) ? obj_y : 0;
+        int32_t y_max = (obj_y + sh - 1 < 159) ? (obj_y + sh - 1) : 159;
+        int32_t x_min = (obj_x > 0) ? obj_x : 0;
+        int32_t x_max = (obj_x + sw - 1 < 239) ? (obj_x + sw - 1) : 239;
+        if (y_min > y_max || x_min > x_max) continue;
+
+        for (int32_t dy = y_min; dy <= y_max; dy++) {
+            int32_t sample_y = dy;
+            if (is_mosaic && obj_mv > 1) {
+                sample_y = dy - (dy % obj_mv);
+                if (sample_y < y_min) sample_y = y_min;
+                if (sample_y > y_max) sample_y = y_max;
+            }
+            int32_t py = sample_y - obj_y;
+            int32_t sy_all = vflip ? (sh - 1 - py) : py;
+            size_t ty = (size_t)(sy_all / 8);
+            size_t sy = (size_t)(sy_all % 8);
+            size_t row_off = (size_t)dy * 240u;
+
+            for (int32_t dx = x_min; dx <= x_max; dx++) {
+                size_t idx = row_off + (size_t)dx;
+                if (obj_mode != 2u && prio >= obj_layer[idx].prio) continue;
+                int32_t sample_x = dx;
+                if (is_mosaic && obj_mh > 1) {
+                    sample_x = dx - (dx % obj_mh);
+                    if (sample_x < x_min) sample_x = x_min;
+                    if (sample_x > x_max) sample_x = x_max;
+                }
+                int32_t px = sample_x - obj_x;
+                int32_t sx_all = hflip ? (sw - 1 - px) : px;
+                size_t tx = (size_t)(sx_all / 8);
+                size_t sx = (size_t)(sx_all % 8);
                 size_t color_idx = 0u;
                 if (is_8bpp) {
                     size_t t = map_1d ? (base_tile + (ty * tpr + tx) * 2u) : (base_tile + ty * 32u + tx * 2u);
@@ -1877,130 +1968,141 @@ static inline void ur_gba_render_objs(const UrGba *g, UrFramebuffer *fb, uint16_
                     if (nib != 0u) color_idx = 256u + pal_bank * 16u + nib;
                 }
                 if (color_idx == 0u) continue;
-                uint16_t raw_c = (uint16_t)((uint16_t)g->pal[color_idx * 2u] | ((uint16_t)g->pal[color_idx * 2u + 1u] << 8));
-                uint16_t c = ur_gba_apply_bldy(raw_c, 4u, bldcnt, evy);
-                ur_gba_set_px(fb, (uint32_t)dx, (uint32_t)dy, c);
+                if (obj_mode == 2u) {
+                    objwin_mask[idx] = 1u;
+                } else {
+                    obj_layer[idx].color = (uint16_t)((uint16_t)g->pal[color_idx * 2u] | ((uint16_t)g->pal[color_idx * 2u + 1u] << 8));
+                    obj_layer[idx].prio = prio;
+                    obj_layer[idx].semi_transparent = (obj_mode == 1u) ? 1u : 0u;
+                }
             }
         }
     }
 }
 
-static inline void ur_gba_render_regular_bg(const UrGba *g, UrFramebuffer *fb, size_t bg, uint16_t bgcnt, uint16_t bldcnt, uint16_t evy) {
-    size_t char_base = (size_t)((bgcnt >> 2) & 3u) * 0x4000u;
-    bool is_8bpp = (bgcnt & 0x0080u) != 0u;
-    size_t screen_base = (size_t)((bgcnt >> 8) & 0x1Fu) * 0x0800u;
-    uint16_t screen_size = (bgcnt >> 14) & 3u;
-    uint32_t w_px = (screen_size == 1u || screen_size == 3u) ? 512u : 256u;
-    uint32_t h_px = (screen_size == 2u || screen_size == 3u) ? 512u : 256u;
-    size_t hofs_off = 0x10u + bg * 4u;
-    uint32_t hofs = (uint32_t)g->io[hofs_off] | ((uint32_t)g->io[hofs_off + 1u] << 8);
-    uint32_t vofs = (uint32_t)g->io[hofs_off + 2u] | ((uint32_t)g->io[hofs_off + 3u] << 8);
-    for (uint32_t y = 0; y < 160u; y++) {
-        uint32_t wy = (y + vofs) % h_px;
+static inline size_t ur_gba_collect_active_bgs(const UrGba *g, uint16_t dispcnt, uint16_t mode, UrBgLayer bgs[4]) {
+    size_t count = 0u;
+    size_t page_off = ((dispcnt & 0x10u) != 0u) ? 0xA000u : 0u;
+    for (size_t bg = 0u; bg < 4u; bg++) {
+        if ((dispcnt & (uint16_t)(1u << (8u + bg))) == 0u) continue;
+        uint8_t kind = 255u;
+        if (mode == 0u || (mode == 1u && bg <= 1u)) kind = 0u;
+        else if ((mode == 1u && bg == 2u) || (mode == 2u && (bg == 2u || bg == 3u))) kind = 1u;
+        else if ((mode == 3u || mode == 5u) && bg == 2u) kind = 2u;
+        else if (mode == 4u && bg == 2u) kind = 3u;
+        if (kind == 255u) continue;
+
+        size_t bgcnt_off = 0x08u + bg * 2u;
+        uint16_t bgcnt = (uint16_t)((uint16_t)g->io[bgcnt_off] | ((uint16_t)g->io[bgcnt_off + 1u] << 8));
+        uint16_t screen_size = (uint16_t)((bgcnt >> 14) & 3u);
+        size_t hofs_off = 0x10u + bg * 4u;
+        UrBgLayer l;
+        memset(&l, 0, sizeof(l));
+        l.idx = (uint8_t)bg;
+        l.prio = (uint8_t)(bgcnt & 3u);
+        l.kind = kind;
+        l.is_8bpp = ((bgcnt & 0x0080u) != 0u) ? 1u : 0u;
+        l.mosaic = ((bgcnt & 0x0040u) != 0u) ? 1u : 0u;
+        l.wrap = ((bgcnt & 0x2000u) != 0u) ? 1u : 0u;
+        l.char_base = (size_t)((bgcnt >> 2) & 3u) * 0x4000u;
+        l.screen_base = (size_t)((bgcnt >> 8) & 0x1Fu) * 0x0800u;
+        l.w_px = (screen_size == 1u || screen_size == 3u) ? 512u : 256u;
+        l.h_px = (screen_size == 2u || screen_size == 3u) ? 512u : 256u;
+        l.hofs = (uint32_t)g->io[hofs_off] | ((uint32_t)g->io[hofs_off + 1u] << 8);
+        l.vofs = (uint32_t)g->io[hofs_off + 2u] | ((uint32_t)g->io[hofs_off + 3u] << 8);
+        l.size_tiles = (size_t)16u << screen_size;
+        l.size_px = (int32_t)(l.size_tiles * 8u);
+        l.page_off = page_off;
+        if (bg >= 2u) {
+            size_t aff_off = 0x20u + (bg - 2u) * 16u;
+            l.pa = (int32_t)(int16_t)(uint16_t)((uint16_t)g->io[aff_off] | ((uint16_t)g->io[aff_off + 1u] << 8));
+            l.pb = (int32_t)(int16_t)(uint16_t)((uint16_t)g->io[aff_off + 2u] | ((uint16_t)g->io[aff_off + 3u] << 8));
+            l.pc = (int32_t)(int16_t)(uint16_t)((uint16_t)g->io[aff_off + 4u] | ((uint16_t)g->io[aff_off + 5u] << 8));
+            l.pd = (int32_t)(int16_t)(uint16_t)((uint16_t)g->io[aff_off + 6u] | ((uint16_t)g->io[aff_off + 7u] << 8));
+            uint32_t raw_x = (uint32_t)g->io[aff_off + 8u] | ((uint32_t)g->io[aff_off + 9u] << 8)
+                | ((uint32_t)g->io[aff_off + 10u] << 16) | ((uint32_t)g->io[aff_off + 11u] << 24);
+            uint32_t raw_y = (uint32_t)g->io[aff_off + 12u] | ((uint32_t)g->io[aff_off + 13u] << 8)
+                | ((uint32_t)g->io[aff_off + 14u] << 16) | ((uint32_t)g->io[aff_off + 15u] << 24);
+            l.ref_x = ur_asr32((int32_t)(raw_x << 4), 4u);
+            l.ref_y = ur_asr32((int32_t)(raw_y << 4), 4u);
+        }
+        bgs[count++] = l;
+    }
+    for (size_t i = 0u; i < count; i++) {
+        for (size_t j = i + 1u; j < count; j++) {
+            if (bgs[j].prio < bgs[i].prio || (bgs[j].prio == bgs[i].prio && bgs[j].idx < bgs[i].idx)) {
+                UrBgLayer tmp = bgs[i];
+                bgs[i] = bgs[j];
+                bgs[j] = tmp;
+            }
+        }
+    }
+    return count;
+}
+
+static inline bool ur_gba_sample_bg(const UrGba *g, const UrBgLayer *bg, uint32_t x, uint32_t y, uint16_t *out_c) {
+    if (bg->kind == 2u) {
+        size_t off = ((size_t)(y * 240u + x)) * 2u;
+        *out_c = (uint16_t)((uint16_t)g->vram[off] | ((uint16_t)g->vram[off + 1u] << 8));
+        return true;
+    }
+    if (bg->kind == 3u) {
+        size_t idx = (size_t)g->vram[bg->page_off + (size_t)(y * 240u + x)];
+        if (idx == 0u) return false;
+        *out_c = (uint16_t)((uint16_t)g->pal[idx * 2u] | ((uint16_t)g->pal[idx * 2u + 1u] << 8));
+        return true;
+    }
+    if (bg->kind == 0u) {
+        uint32_t wy = (y + bg->vofs) % bg->h_px;
+        uint32_t wx = (x + bg->hofs) % bg->w_px;
         uint32_t ty_g = wy / 8u, py = wy % 8u;
-        for (uint32_t x = 0; x < 240u; x++) {
-            uint32_t wx = (x + hofs) % w_px;
-            uint32_t tx_g = wx / 8u, px = wx % 8u;
-            size_t block = 0u;
-            if (tx_g >= 32u) block += 1u;
-            if (ty_g >= 32u) block += (w_px == 512u) ? 2u : 1u;
-            uint32_t tx = tx_g % 32u, ty = ty_g % 32u;
-            size_t eoff = screen_base + block * 0x800u + (size_t)(ty * 32u + tx) * 2u;
-            if (eoff + 1u >= sizeof(g->vram)) continue;
-            uint16_t entry = (uint16_t)((uint16_t)g->vram[eoff] | ((uint16_t)g->vram[eoff + 1u] << 8));
-            size_t tile_idx = (size_t)(entry & 0x03FFu);
-            bool hflip = (entry & 0x0400u) != 0u;
-            bool vflip = (entry & 0x0800u) != 0u;
+        uint32_t tx_g = wx / 8u, px = wx % 8u;
+        size_t block = 0u;
+        if (tx_g >= 32u) block += 1u;
+        if (ty_g >= 32u) block += (bg->w_px == 512u) ? 2u : 1u;
+        size_t eoff = bg->screen_base + block * 0x800u + (size_t)((ty_g % 32u) * 32u + (tx_g % 32u)) * 2u;
+        if (eoff + 1u >= sizeof(g->vram)) return false;
+        uint16_t entry = (uint16_t)((uint16_t)g->vram[eoff] | ((uint16_t)g->vram[eoff + 1u] << 8));
+        size_t tile_idx = (size_t)(entry & 0x03FFu);
+        size_t sx = (size_t)(((entry & 0x0400u) != 0u) ? (7u - px) : px);
+        size_t sy = (size_t)(((entry & 0x0800u) != 0u) ? (7u - py) : py);
+        size_t color_idx = 0u;
+        if (bg->is_8bpp) {
+            size_t off = bg->char_base + tile_idx * 64u + sy * 8u + sx;
+            if (off >= sizeof(g->vram)) return false;
+            color_idx = (size_t)g->vram[off];
+        } else {
             size_t pal_bank = (size_t)((entry >> 12) & 0xFu);
-            size_t sx = (size_t)(hflip ? (7u - px) : px);
-            size_t sy = (size_t)(vflip ? (7u - py) : py);
-            size_t color_idx = 0u;
-            if (is_8bpp) {
-                size_t off = char_base + tile_idx * 64u + sy * 8u + sx;
-                if (off >= sizeof(g->vram)) continue;
-                color_idx = (size_t)g->vram[off];
-            } else {
-                size_t off = char_base + tile_idx * 32u + sy * 4u + (sx / 2u);
-                if (off >= sizeof(g->vram)) continue;
-                uint8_t raw = g->vram[off];
-                size_t nib = (size_t)(((sx & 1u) == 0u) ? (raw & 0xFu) : (raw >> 4));
-                if (nib != 0u) color_idx = pal_bank * 16u + nib;
-            }
-            if (color_idx == 0u) continue;
-            uint16_t raw_c = (uint16_t)((uint16_t)g->pal[color_idx * 2u] | ((uint16_t)g->pal[color_idx * 2u + 1u] << 8));
-            uint16_t c = ur_gba_apply_bldy(raw_c, (uint16_t)bg, bldcnt, evy);
-            ur_gba_set_px(fb, x, y, c);
+            size_t off = bg->char_base + tile_idx * 32u + sy * 4u + (sx / 2u);
+            if (off >= sizeof(g->vram)) return false;
+            uint8_t raw = g->vram[off];
+            size_t nib = (size_t)(((sx & 1u) == 0u) ? (raw & 0xFu) : (raw >> 4));
+            if (nib != 0u) color_idx = pal_bank * 16u + nib;
         }
+        if (color_idx == 0u) return false;
+        *out_c = (uint16_t)((uint16_t)g->pal[color_idx * 2u] | ((uint16_t)g->pal[color_idx * 2u + 1u] << 8));
+        return true;
     }
-}
-
-static inline void ur_gba_render_affine_bg(const UrGba *g, UrFramebuffer *fb, size_t bg, uint16_t bgcnt, uint16_t bldcnt, uint16_t evy) {
-    size_t char_base = (size_t)((bgcnt >> 2) & 3u) * 0x4000u;
-    size_t screen_base = (size_t)((bgcnt >> 8) & 0x1Fu) * 0x0800u;
-    bool wrap = (bgcnt & 0x2000u) != 0u;
-    size_t size_tiles = (size_t)16u << ((bgcnt >> 14) & 3u);
-    int32_t size_px = (int32_t)(size_tiles * 8u);
-    size_t aff_off = 0x20u + (bg - 2u) * 16u;
-    int32_t pa = (int32_t)(int16_t)(uint16_t)((uint16_t)g->io[aff_off] | ((uint16_t)g->io[aff_off + 1u] << 8));
-    int32_t pb = (int32_t)(int16_t)(uint16_t)((uint16_t)g->io[aff_off + 2u] | ((uint16_t)g->io[aff_off + 3u] << 8));
-    int32_t pc = (int32_t)(int16_t)(uint16_t)((uint16_t)g->io[aff_off + 4u] | ((uint16_t)g->io[aff_off + 5u] << 8));
-    int32_t pd = (int32_t)(int16_t)(uint16_t)((uint16_t)g->io[aff_off + 6u] | ((uint16_t)g->io[aff_off + 7u] << 8));
-    uint32_t raw_x = (uint32_t)g->io[aff_off + 8u] | ((uint32_t)g->io[aff_off + 9u] << 8)
-        | ((uint32_t)g->io[aff_off + 10u] << 16) | ((uint32_t)g->io[aff_off + 11u] << 24);
-    uint32_t raw_y = (uint32_t)g->io[aff_off + 12u] | ((uint32_t)g->io[aff_off + 13u] << 8)
-        | ((uint32_t)g->io[aff_off + 14u] << 16) | ((uint32_t)g->io[aff_off + 15u] << 24);
-    int32_t ref_x = ur_asr32((int32_t)(raw_x << 4), 4u);
-    int32_t ref_y = ur_asr32((int32_t)(raw_y << 4), 4u);
-    for (int32_t y = 0; y < 160; y++) {
-        for (int32_t x = 0; x < 240; x++) {
-            int32_t tx_fp = (int32_t)((uint32_t)ref_x + (uint32_t)(pa * x) + (uint32_t)(pb * y));
-            int32_t ty_fp = (int32_t)((uint32_t)ref_y + (uint32_t)(pc * x) + (uint32_t)(pd * y));
-            int32_t px = ur_asr32(tx_fp, 8u);
-            int32_t py = ur_asr32(ty_fp, 8u);
-            if (wrap) {
-                px = ur_rem_euclid(px, size_px);
-                py = ur_rem_euclid(py, size_px);
-            } else if (px < 0 || py < 0 || px >= size_px || py >= size_px) {
-                continue;
-            }
-            size_t tile_off = screen_base + (size_t)(py / 8) * size_tiles + (size_t)(px / 8);
-            if (tile_off >= sizeof(g->vram)) continue;
-            size_t tile_idx = (size_t)g->vram[tile_off];
-            size_t pix_off = char_base + tile_idx * 64u + (size_t)(py % 8) * 8u + (size_t)(px % 8);
-            if (pix_off >= sizeof(g->vram)) continue;
-            size_t color_idx = (size_t)g->vram[pix_off];
-            if (color_idx == 0u) continue;
-            uint16_t raw_c = (uint16_t)((uint16_t)g->pal[color_idx * 2u] | ((uint16_t)g->pal[color_idx * 2u + 1u] << 8));
-            uint16_t c = ur_gba_apply_bldy(raw_c, (uint16_t)bg, bldcnt, evy);
-            ur_gba_set_px(fb, (uint32_t)x, (uint32_t)y, c);
-        }
+    int32_t xi = (int32_t)x, yi = (int32_t)y;
+    int32_t tx_fp = (int32_t)((uint32_t)bg->ref_x + (uint32_t)(bg->pa * xi) + (uint32_t)(bg->pb * yi));
+    int32_t ty_fp = (int32_t)((uint32_t)bg->ref_y + (uint32_t)(bg->pc * xi) + (uint32_t)(bg->pd * yi));
+    int32_t px = ur_asr32(tx_fp, 8u);
+    int32_t py = ur_asr32(ty_fp, 8u);
+    if (bg->wrap) {
+        px = ur_rem_euclid(px, bg->size_px);
+        py = ur_rem_euclid(py, bg->size_px);
+    } else if (px < 0 || py < 0 || px >= bg->size_px || py >= bg->size_px) {
+        return false;
     }
-}
-
-static inline void ur_gba_render_tiled_mode(const UrGba *g, UrFramebuffer *fb, uint16_t dispcnt, uint16_t mode, uint16_t bldcnt, uint16_t evy) {
-    uint16_t backdrop_raw = (uint16_t)((uint16_t)g->pal[0] | ((uint16_t)g->pal[1] << 8));
-    uint16_t backdrop = ur_gba_apply_bldy(backdrop_raw, 5u, bldcnt, evy);
-    for (uint32_t y = 0; y < 160u; y++) {
-        for (uint32_t x = 0; x < 240u; x++) {
-            ur_gba_set_px(fb, x, y, backdrop);
-        }
-    }
-    for (int prio = 3; prio >= 0; prio--) {
-        for (int bg = 3; bg >= 0; bg--) {
-            if ((dispcnt & (uint16_t)(1u << (8 + bg))) == 0u) continue;
-            size_t bgcnt_off = 0x08u + (size_t)bg * 2u;
-            uint16_t bgcnt = (uint16_t)((uint16_t)g->io[bgcnt_off] | ((uint16_t)g->io[bgcnt_off + 1u] << 8));
-            if ((int)(bgcnt & 3u) != prio) continue;
-            if (mode == 0u || (mode == 1u && bg <= 1)) {
-                ur_gba_render_regular_bg(g, fb, (size_t)bg, bgcnt, bldcnt, evy);
-            } else if ((mode == 1u && bg == 2) || (mode == 2u && (bg == 2 || bg == 3))) {
-                ur_gba_render_affine_bg(g, fb, (size_t)bg, bgcnt, bldcnt, evy);
-            }
-        }
-        if ((dispcnt & 0x1000u) != 0u) {
-            ur_gba_render_objs(g, fb, dispcnt, (uint16_t)prio, bldcnt, evy);
-        }
-    }
+    size_t tile_off = bg->screen_base + (size_t)(py / 8) * bg->size_tiles + (size_t)(px / 8);
+    if (tile_off >= sizeof(g->vram)) return false;
+    size_t tile_idx = (size_t)g->vram[tile_off];
+    size_t pix_off = bg->char_base + tile_idx * 64u + (size_t)(py % 8) * 8u + (size_t)(px % 8);
+    if (pix_off >= sizeof(g->vram)) return false;
+    size_t color_idx = (size_t)g->vram[pix_off];
+    if (color_idx == 0u) return false;
+    *out_c = (uint16_t)((uint16_t)g->pal[color_idx * 2u] | ((uint16_t)g->pal[color_idx * 2u + 1u] << 8));
+    return true;
 }
 
 static inline void ur_gba_render_fb(const UrGba *g, UrFramebuffer *fb) {
@@ -2015,32 +2117,132 @@ static inline void ur_gba_render_fb(const UrGba *g, UrFramebuffer *fb) {
         ur_fb_compute_metrics(fb);
         return;
     }
+
+    uint16_t mode = (uint16_t)(dispcnt & 7u);
     uint16_t bldcnt = (uint16_t)((uint16_t)g->io[0x50] | ((uint16_t)g->io[0x51] << 8));
+    uint16_t eff = (uint16_t)((bldcnt >> 6) & 3u);
+    uint16_t bldalpha = (uint16_t)((uint16_t)g->io[0x52] | ((uint16_t)g->io[0x53] << 8));
+    uint16_t eva = (uint16_t)(bldalpha & 0x1Fu);
+    if (eva > 16u) eva = 16u;
+    uint16_t evb = (uint16_t)((bldalpha >> 8) & 0x1Fu);
+    if (evb > 16u) evb = 16u;
     uint16_t evy = (uint16_t)(g->io[0x54] & 0x1Fu);
     if (evy > 16u) evy = 16u;
-    uint16_t mode = dispcnt & 7u;
-    if (mode <= 2u) {
-        ur_gba_render_tiled_mode(g, fb, dispcnt, mode, bldcnt, evy);
-    } else if (mode == 4u) {
-        size_t page_off = ((dispcnt & 0x10u) != 0u) ? 0xA000u : 0u;
-        for (uint32_t y = 0; y < 160u; y++) {
-            for (uint32_t x = 0; x < 240u; x++) {
-                size_t idx = (size_t)g->vram[page_off + y * 240u + x];
-                uint16_t raw_c = (uint16_t)((uint16_t)g->pal[idx * 2u] | ((uint16_t)g->pal[idx * 2u + 1u] << 8));
-                uint16_t c = ur_gba_apply_bldy(raw_c, 2u, bldcnt, evy);
-                ur_gba_set_px(fb, x, y, c);
-            }
+
+    uint16_t mosaic_reg = (uint16_t)((uint16_t)g->io[0x4C] | ((uint16_t)g->io[0x4D] << 8));
+    uint32_t bg_mh = (uint32_t)(mosaic_reg & 0xFu) + 1u;
+    uint32_t bg_mv = (uint32_t)((mosaic_reg >> 4) & 0xFu) + 1u;
+    int32_t obj_mh = (int32_t)((mosaic_reg >> 8) & 0xFu) + 1;
+    int32_t obj_mv = (int32_t)((mosaic_reg >> 12) & 0xFu) + 1;
+
+    bool win_enabled = (dispcnt & 0xE000u) != 0u;
+    bool win0_on = (dispcnt & 0x2000u) != 0u;
+    bool win1_on = (dispcnt & 0x4000u) != 0u;
+    bool objwin_on = (dispcnt & 0x8000u) != 0u;
+    uint32_t win0_x1 = 0u, win0_x2 = 0u, win1_x1 = 0u, win1_x2 = 0u;
+    uint32_t win0_y1 = 0u, win0_y2 = 0u, win1_y1 = 0u, win1_y2 = 0u;
+    ur_gba_normalize_win_range((uint16_t)((uint16_t)g->io[0x40] | ((uint16_t)g->io[0x41] << 8)), 240u, &win0_x1, &win0_x2);
+    ur_gba_normalize_win_range((uint16_t)((uint16_t)g->io[0x42] | ((uint16_t)g->io[0x43] << 8)), 240u, &win1_x1, &win1_x2);
+    ur_gba_normalize_win_range((uint16_t)((uint16_t)g->io[0x44] | ((uint16_t)g->io[0x45] << 8)), 160u, &win0_y1, &win0_y2);
+    ur_gba_normalize_win_range((uint16_t)((uint16_t)g->io[0x46] | ((uint16_t)g->io[0x47] << 8)), 160u, &win1_y1, &win1_y2);
+    uint8_t win0_ctrl = (uint8_t)(g->io[0x48] & 0x3Fu);
+    uint8_t win1_ctrl = (uint8_t)(g->io[0x49] & 0x3Fu);
+    uint8_t winout_ctrl = (uint8_t)(g->io[0x4A] & 0x3Fu);
+    uint8_t objwin_ctrl = (uint8_t)(g->io[0x4B] & 0x3Fu);
+
+    bool obj_enabled = (dispcnt & 0x1000u) != 0u;
+    UrObjPixel *obj_layer = NULL;
+    uint8_t *objwin_mask = NULL;
+    if (obj_enabled) {
+        obj_layer = (UrObjPixel *)calloc(240u * 160u, sizeof(UrObjPixel));
+        if (objwin_on) {
+            objwin_mask = (uint8_t *)calloc(240u * 160u, 1u);
         }
-    } else {
-        for (uint32_t y = 0; y < 160u; y++) {
-            for (uint32_t x = 0; x < 240u; x++) {
-                size_t off = ((size_t)(y * 240u + x)) * 2u;
-                uint16_t raw_c = (uint16_t)((uint16_t)g->vram[off] | ((uint16_t)g->vram[off + 1u] << 8));
-                uint16_t c = ur_gba_apply_bldy(raw_c, 2u, bldcnt, evy);
-                ur_gba_set_px(fb, x, y, c);
+        ur_gba_build_obj_layers(g, dispcnt, mode, obj_layer, objwin_mask, obj_mh, obj_mv);
+    }
+
+    UrBgLayer bgs[4];
+    size_t bg_count = ur_gba_collect_active_bgs(g, dispcnt, mode, bgs);
+    uint16_t backdrop = (uint16_t)((uint16_t)g->pal[0] | ((uint16_t)g->pal[1] << 8));
+
+    for (uint32_t y = 0u; y < 160u; y++) {
+        bool y_in_win0 = win0_on && ur_gba_in_win_range(y, win0_y1, win0_y2);
+        bool y_in_win1 = win1_on && ur_gba_in_win_range(y, win1_y1, win1_y2);
+        uint32_t bg_mos_y = y - (y % bg_mv);
+        size_t row_off = (size_t)y * 240u;
+        for (uint32_t x = 0u; x < 240u; x++) {
+            size_t idx = row_off + (size_t)x;
+            uint8_t win_ctrl = 0x3Fu;
+            if (win_enabled) {
+                if (y_in_win0 && ur_gba_in_win_range(x, win0_x1, win0_x2)) {
+                    win_ctrl = win0_ctrl;
+                } else if (y_in_win1 && ur_gba_in_win_range(x, win1_x1, win1_x2)) {
+                    win_ctrl = win1_ctrl;
+                } else if (objwin_on && objwin_mask && objwin_mask[idx]) {
+                    win_ctrl = objwin_ctrl;
+                } else {
+                    win_ctrl = winout_ctrl;
+                }
             }
+            bool win_sfx = (win_ctrl & 0x20u) != 0u;
+            uint32_t bg_mos_x = x - (x % bg_mh);
+
+            bool has_top = false, has_bot = false;
+            uint16_t top_layer = 5u, bot_layer = 5u;
+            uint16_t top_color = backdrop, bot_color = backdrop;
+            uint8_t top_semi = 0u;
+
+            bool has_obj = obj_enabled && obj_layer && ((win_ctrl & 0x10u) != 0u) && obj_layer[idx].prio < 4u;
+            for (uint8_t prio = 0u; prio < 4u && !has_bot; prio++) {
+                if (has_obj && obj_layer[idx].prio == prio) {
+                    if (!has_top) {
+                        has_top = true;
+                        top_layer = 4u;
+                        top_color = obj_layer[idx].color;
+                        top_semi = obj_layer[idx].semi_transparent;
+                    } else {
+                        has_bot = true;
+                        bot_layer = 4u;
+                        bot_color = obj_layer[idx].color;
+                        break;
+                    }
+                }
+                for (size_t b = 0u; b < bg_count; b++) {
+                    if (bgs[b].prio != prio || ((win_ctrl & (uint8_t)(1u << bgs[b].idx)) == 0u)) continue;
+                    uint32_t sx = bgs[b].mosaic ? bg_mos_x : x;
+                    uint32_t sy = bgs[b].mosaic ? bg_mos_y : y;
+                    uint16_t c = 0u;
+                    if (ur_gba_sample_bg(g, &bgs[b], sx, sy, &c)) {
+                        if (!has_top) {
+                            has_top = true;
+                            top_layer = (uint16_t)bgs[b].idx;
+                            top_color = c;
+                            top_semi = 0u;
+                        } else {
+                            has_bot = true;
+                            bot_layer = (uint16_t)bgs[b].idx;
+                            bot_color = c;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            bool t1 = (bldcnt & (uint16_t)(1u << top_layer)) != 0u;
+            bool t2 = (bldcnt & (uint16_t)(1u << (8u + bot_layer))) != 0u;
+            uint16_t final_c = top_color;
+            if (top_layer == 4u && top_semi && t2) {
+                final_c = ur_gba_blend_alpha(top_color, bot_color, eva, evb);
+            } else if (win_sfx && eff == 1u && t1 && t2) {
+                final_c = ur_gba_blend_alpha(top_color, bot_color, eva, evb);
+            } else if (win_sfx && (eff == 2u || eff == 3u) && t1) {
+                final_c = ur_gba_apply_bldy(top_color, top_layer, bldcnt, evy);
+            }
+            ur_gba_set_px(fb, x, y, final_c);
         }
     }
+    free(obj_layer);
+    free(objwin_mask);
     ur_fb_compute_metrics(fb);
 }
 

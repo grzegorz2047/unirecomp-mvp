@@ -405,11 +405,13 @@ mod tests {
         // Audio writes are stubbed (no trap, recorded as Stub gap)
         gba.write_mem(0x0800_0110, 0x0400_0084, Width::W16, 0x008F);
         gba.write_mem(0x0800_0114, 0x0400_00A0, Width::W32, 0x1122_3344);
-        // PPU window / mosaic / alpha blend are Stub; DISPCNT WIN0 bit is Partial
+        // PPU window / mosaic / alpha blend / DISPCNT WIN0 are now Implemented (no Stub/Partial gap)
         gba.write_mem(0x0800_0118, 0x0400_0040, Width::W16, 0x1020);
         gba.write_mem(0x0800_011C, 0x0400_004C, Width::W16, 0x0022);
         gba.write_mem(0x0800_0120, 0x0400_0052, Width::W16, 0x0808);
         gba.write_mem(0x0800_0124, 0x0400_0000, Width::W16, 0x2403);
+        // Mode 5 (0x0005) remains Partial on DISPCNT
+        gba.write_mem(0x0800_0128, 0x0400_0000, Width::W16, 0x0005);
         // DMA1 timing 3 (Sound FIFO) is Missing trap + gap
         gba.write_mem(0x0800_0130, 0x0400_00C4, Width::W32, 0xB600_0001);
         // AGBPrint debug writes are Ignored (no trap!)
@@ -421,9 +423,9 @@ mod tests {
         let gaps = gba.finalize_gaps(&[]);
         assert!(gaps.iter().any(|g| g.status == MmioStatus::Stub && g.address_or_id == 0x0400_0084));
         assert!(gaps.iter().any(|g| g.status == MmioStatus::Stub && g.address_or_id == 0x0400_00A0));
-        assert!(gaps.iter().any(|g| g.status == MmioStatus::Stub && g.address_or_id == 0x0400_0040));
-        assert!(gaps.iter().any(|g| g.status == MmioStatus::Stub && g.address_or_id == 0x0400_004C));
-        assert!(gaps.iter().any(|g| g.status == MmioStatus::Stub && g.address_or_id == 0x0400_0052));
+        assert!(!gaps.iter().any(|g| g.address_or_id == 0x0400_0040));
+        assert!(!gaps.iter().any(|g| g.address_or_id == 0x0400_004C));
+        assert!(!gaps.iter().any(|g| g.address_or_id == 0x0400_0052));
         assert!(gaps.iter().any(|g| g.status == MmioStatus::Partial && g.address_or_id == 0x0400_0000));
         assert!(gaps.iter().any(|g| g.status == MmioStatus::Missing && g.category == "dma" && g.address_or_id == 0x0400_00C6));
         assert!(gaps.iter().any(|g| g.status == MmioStatus::Ignored && g.category == "debug_io" && g.address_or_id == 0x09FE_2000));
@@ -432,5 +434,34 @@ mod tests {
         assert!(gba.traps.iter().any(|t| t.access == "dma_timing_3" && t.address_or_id == 0x0400_00C6));
         assert!(gba.traps.iter().any(|t| t.kind == TrapKind::UnmappedMemory && t.address_or_id == 0x0100_0000));
         assert!(!gba.traps.iter().any(|t| t.address_or_id == 0x09FE_2000 || t.address_or_id == 0x09FF_F780));
+    }
+
+    #[test]
+    fn gba_ppu_alpha_5bit_rounding_and_clamping() {
+        use crate::platform::gba::GbaPlatform;
+        use ur_ir::Width;
+
+        let mut gba = GbaPlatform::new(vec![0u8; 256]);
+        // Backdrop = black, BG0 color 1 = (31, 0, 0), BG1 color 2 = (0, 31, 0)
+        gba.pal[2..4].copy_from_slice(&0x001Fu16.to_le_bytes());
+        gba.pal[4..6].copy_from_slice(&0x03E0u16.to_le_bytes());
+        gba.vram[0x20..0x40].fill(0x11);
+        gba.vram[0x40..0x60].fill(0x22);
+        gba.vram[0xF000] = 1; // BG0 tile (0,0)
+        gba.vram[0xF800] = 2; // BG1 tile (0,0)
+        gba.write_mem(0, 0x0400_0008, Width::W16, 0x1E00); // BG0 prio 0
+        gba.write_mem(0, 0x0400_000A, Width::W16, 0x1F01); // BG1 prio 1
+        gba.write_mem(0, 0x0400_0050, Width::W16, 0x0241); // alpha, t1=BG0, t2=BG1
+        gba.write_mem(0, 0x0400_0052, Width::W16, 0x0808); // EVA=8, EVB=8
+        gba.write_mem(0, 0x0400_0000, Width::W16, 0x0300); // Mode 0 + BG0 + BG1
+
+        // Odd 5-bit rounding: (31 * 8 + 0 * 8) / 16 = 15 -> (15 << 3) | (15 >> 2) = 123
+        let fb = gba.render_framebuffer();
+        assert_eq!(&fb.rgb[0..3], &[123, 123, 0]);
+
+        // Clamp to 31 saturation: EVA=16, EVB=16 -> R=31, G=31 -> (255, 255, 0)
+        gba.write_mem(0, 0x0400_0052, Width::W16, 0x1010);
+        let fb_sat = gba.render_framebuffer();
+        assert_eq!(&fb_sat.rgb[0..3], &[255, 255, 0]);
     }
 }

@@ -10,31 +10,32 @@ Encrypted retail `.pkg` files are intentionally rejected with `EncryptedUnsuppor
 
 ## Quickstart (PC Binary)
 
-Download the prebuilt release archive from **GitHub Releases** (`unirecomp-v0.2.1-windows-x64.zip` or `unirecomp-v0.2.1-linux-x64.tar.gz`), or build from source:
+Download the prebuilt release archive from **GitHub Releases** (`unirecomp-v0.2.2-windows-x64.zip` or `unirecomp-v0.2.2-linux-x64.tar.gz`), or build from source:
 
 ```bash
 cargo build --release --bin unirecomp
 ```
 
-### 0. Check available backends & compilers (`v0.2.1`)
+### 0. Check available backends & compilers (`v0.2.2`)
 ```powershell
 .\unirecomp.exe doctor
 ```
 Checks:
 - Built-in **native x86-64 `W^X` JIT** (`VirtualAlloc`/`VirtualProtect` on Windows, `mmap`/`mprotect` on Linux).
-- C11 compilers both on `PATH` and **outside `PATH`**: bundled `tcc`, `zig cc`, MSYS2 (`ucrt64`/`mingw64`/`clang64`), MinGW, Strawberry, LLVM, Scoop, Chocolatey, WinGet packages, and **Visual Studio `cl.exe` via `vswhere.exe` + automatic `vcvars64.bat`**.
+- C11 compilers both on `PATH` and **outside `PATH`**: bundled `tcc`, `zig cc`, MSYS2 (`ucrt64`/`mingw64`/`clang64`), MinGW, Strawberry, LLVM, Scoop, Chocolatey, WinGet packages, and **Visual Studio `cl.exe` via `vswhere.exe` + automatic `vcvars64.bat` `.cmd` wrapper** (works from plain PowerShell, even on non-`C:` drives like `D:\VS\BuildTools`).
 
 ### 1. Run built-in offline self-test & dump rendered BMP frames
 ```bash
 ./unirecomp selftest --out-dir ./out --json
 ```
 
-### 2. Recompile to a standalone executable & verify bit-for-bit (`v0.2.1`)
+### 2. Recompile to a standalone executable & verify bit-for-bit (`v0.2.2`)
 Works **out-of-the-box even without any C compiler installed** (`--backend auto` uses C11 if discovered, otherwise automatically builds a standalone native x86-64 JIT executable!):
 ```powershell
 .\unirecomp.exe recompile .\fixtures\demo_homebrew.pkg --out-dir .\moj_aot_pkg --build --verify
 .\unirecomp.exe recompile .\fixtures\demo_mode3.gba --out-dir .\moj_aot_mode3 --backend jit --build --verify
 .\unirecomp.exe recompile .\fixtures\demo_mode3.gba --out-dir .\moj_aot_c11 --backend c11 --build --verify
+.\unirecomp.exe recompile .\fixtures\demo_homebrew.pkg --out-dir .\moj_msvc_pkg --backend c11 --cc msvc --build --verify
 
 # Run the generated standalone executable directly:
 .\moj_aot_pkg\demo_homebrew_aot.exe --out-fb pkg_native.bmp --json

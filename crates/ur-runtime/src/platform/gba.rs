@@ -2,6 +2,11 @@
 //! generic IRQ/VCount hook, SIO/RCNT, Audio MMIO, Flash 128 KB, BIOS HLE, and PPU Mode 0-4/OBJ/Fade.
 
 use crate::cpu::CpuState;
+use crate::platform::gba_clock::{
+    GBA_CYCLES_PER_AUDIO_SAMPLE, GBA_CYCLES_PER_FRAME, GBA_CYCLES_PER_HBLANK,
+    GBA_CYCLES_PER_SCANLINE, GBA_CYCLES_PER_STEP, GBA_TIMER_PRESCALERS, GBA_TOTAL_SCANLINES,
+    GBA_VBLANK_OFFSET, GBA_VBLANK_START_CYCLE, GBA_VISIBLE_SCANLINES,
+};
 use crate::platform::gba_mmio::{
     is_agbprint_addr, is_test_trap_mmio, lookup_gba_mmio, test_trap_mmio_hint, MmioStatus,
     TEST_TRAP_SWI,
@@ -22,7 +27,6 @@ const PAL_BASE: u64 = 0x0500_0000;
 const VRAM_BASE: u64 = 0x0600_0000;
 const OAM_BASE: u64 = 0x0700_0000;
 const SRAM_BASE: u64 = 0x0E00_0000;
-const CYCLES_PER_STEP: u64 = 16;
 
 /// Exact 65-entry quarter-wave sine LUT: round(16384 * sin(i * pi / 128)).
 const SIN_Q64: [i16; 65] = [
@@ -122,7 +126,7 @@ pub struct GbaPlatform {
     pub vblank_frames: u32,
     pub ppu_dirty: bool,
     pub vcount: u16,
-    pub step_accum: u64,
+    pub cycles: u64,
     pub enable_test_trap_mmio: bool,
     pub traps: Vec<ShimTrap>,
     pub events: BTreeMap<(String, u64), PlatformEvent>,
@@ -165,7 +169,7 @@ impl GbaPlatform {
             vblank_frames: 0,
             ppu_dirty: false,
             vcount: 0,
-            step_accum: 0,
+            cycles: 0,
             enable_test_trap_mmio,
             traps: Vec::new(),
             events: BTreeMap::new(),
@@ -317,8 +321,30 @@ impl GbaPlatform {
         self.io[off + 1] = bytes[1];
     }
 
+    pub fn audio_samples_elapsed(&self) -> u64 {
+        self.cycles / GBA_CYCLES_PER_AUDIO_SAMPLE
+    }
+
+    pub fn scanline_cycle(&self) -> u16 {
+        (self.cycles % GBA_CYCLES_PER_SCANLINE) as u16
+    }
+
+    pub fn frame_cycle(&self) -> u32 {
+        (self.cycles % GBA_CYCLES_PER_FRAME) as u32
+    }
+
+    fn has_active_dma_timing(&self, expected_timing: u16) -> bool {
+        for ch in 0..4usize {
+            let base = 0xB0 + ch * 12;
+            let cnt_h = u16::from_le_bytes([self.io[base + 10], self.io[base + 11]]);
+            if (cnt_h & 0x8000) != 0 && ((cnt_h >> 12) & 3) == expected_timing {
+                return true;
+            }
+        }
+        false
+    }
+
     fn tick_timers(&mut self, cycles: u64) {
-        const PRESCALERS: [u64; 4] = [1, 64, 256, 1024];
         let mut prev_overflows = 0u64;
         for ch in 0..4usize {
             let ctrl = self.timer_ctrl[ch];
@@ -329,7 +355,7 @@ impl GbaPlatform {
             let inc = if ch > 0 && (ctrl & 0x04) != 0 {
                 prev_overflows
             } else {
-                let prescaler = PRESCALERS[(ctrl & 3) as usize];
+                let prescaler = GBA_TIMER_PRESCALERS[(ctrl & 3) as usize];
                 let total = (self.timer_sub[ch] as u64).saturating_add(cycles);
                 self.timer_sub[ch] = (total % prescaler) as u32;
                 total / prescaler
@@ -359,23 +385,32 @@ impl GbaPlatform {
         }
     }
 
-    pub fn tick(&mut self, steps: u64) {
-        let prev_accum = self.step_accum;
-        let prev_line = self.vcount;
-        self.step_accum = self.step_accum.wrapping_add(steps);
-        const STEPS_PER_FRAME: u64 = 64 * 228;
-        const VBLANK_OFFSET: u64 = 64 * (228 - 160);
-        let prev_vb = prev_accum.saturating_add(VBLANK_OFFSET) / STEPS_PER_FRAME;
-        let new_vb = self.step_accum.saturating_add(VBLANK_OFFSET) / STEPS_PER_FRAME;
-        self.vblank_frames = self.vblank_frames.saturating_add(new_vb.saturating_sub(prev_vb) as u32);
-        let new_line = ((self.step_accum / 64) % 228) as u16;
-        let crossed_frame = (self.step_accum / STEPS_PER_FRAME) > (prev_accum / STEPS_PER_FRAME);
+    /// Advances the single canonical GBA master cycle counter and derives PPU, VBlank, VCount IRQ, DMA, and timers from it.
+    pub fn advance_cycles(&mut self, delta: u64) {
+        if delta == 0 {
+            return;
+        }
+        let prev = self.cycles;
+        let next = prev.wrapping_add(delta);
+        self.cycles = next;
+
+        let prev_total_lines = prev / GBA_CYCLES_PER_SCANLINE;
+        let next_total_lines = next / GBA_CYCLES_PER_SCANLINE;
+        let lines_crossed = next_total_lines.saturating_sub(prev_total_lines);
+        let prev_line = (prev_total_lines % GBA_TOTAL_SCANLINES) as u16;
+        let new_line = (next_total_lines % GBA_TOTAL_SCANLINES) as u16;
+
+        let prev_vb = prev.saturating_add(GBA_VBLANK_OFFSET) / GBA_CYCLES_PER_FRAME;
+        let next_vb = next.saturating_add(GBA_VBLANK_OFFSET) / GBA_CYCLES_PER_FRAME;
+        let vblanks_crossed = next_vb.saturating_sub(prev_vb);
+        self.vblank_frames = self.vblank_frames.saturating_add(vblanks_crossed as u32);
+
         self.vcount = new_line;
         self.io[0x06] = (new_line & 0xFF) as u8;
         self.io[0x07] = ((new_line >> 8) & 0xFF) as u8;
 
         let lyc = self.io[0x05] as u16;
-        if new_line >= 160 {
+        if new_line >= GBA_VISIBLE_SCANLINES as u16 {
             self.io[0x04] |= 0x01;
         } else {
             self.io[0x04] &= !0x01;
@@ -386,22 +421,42 @@ impl GbaPlatform {
             self.io[0x04] &= !0x04;
         }
 
-        if new_line != prev_line || crossed_frame {
-            if new_line == lyc && (self.io[0x04] & 0x20) != 0 {
+        if lines_crossed > 0 && lyc < GBA_TOTAL_SCANLINES as u16 && (self.io[0x04] & 0x20) != 0 {
+            let dist = ((lyc as u64) + GBA_TOTAL_SCANLINES - (prev_line as u64)) % GBA_TOTAL_SCANLINES;
+            if lines_crossed >= GBA_TOTAL_SCANLINES || (dist > 0 && dist <= lines_crossed) {
                 self.io[0x202] |= 0x04; // IF VCount Match
             }
-            if new_line < 160 {
-                self.run_dma_for_timing(2); // HBlank DMA
+        }
+
+        let prev_hb = prev.saturating_add(GBA_CYCLES_PER_HBLANK) / GBA_CYCLES_PER_SCANLINE;
+        let next_hb = next.saturating_add(GBA_CYCLES_PER_HBLANK) / GBA_CYCLES_PER_SCANLINE;
+        if next_hb > prev_hb && self.has_active_dma_timing(2) {
+            let end_hb = next_hb.min(prev_hb.saturating_add(GBA_TOTAL_SCANLINES));
+            for hb in (prev_hb + 1)..=end_hb {
+                if (hb - 1) % GBA_TOTAL_SCANLINES < GBA_VISIBLE_SCANLINES {
+                    self.run_dma_for_timing(2); // HBlank DMA
+                    if !self.has_active_dma_timing(2) {
+                        break;
+                    }
+                }
             }
         }
-        if (prev_line < 160 && new_line >= 160) || crossed_frame {
-            self.run_dma_for_timing(1); // VBlank DMA
+
+        if vblanks_crossed > 0 {
+            let n = vblanks_crossed.min(4);
+            for _ in 0..n {
+                self.run_dma_for_timing(1); // VBlank DMA
+            }
             if (self.io[0x04] & 0x08) != 0 {
                 self.io[0x202] |= 0x01; // IF VBlank
             }
         }
 
-        self.tick_timers(steps.saturating_mul(CYCLES_PER_STEP));
+        self.tick_timers(delta);
+    }
+
+    pub fn tick(&mut self, steps: u64) {
+        self.advance_cycles(steps.saturating_mul(GBA_CYCLES_PER_STEP));
     }
 
     fn flash_read_byte(&self, off: usize) -> u8 {
@@ -1279,12 +1334,13 @@ impl GbaPlatform {
     }
 
     fn trigger_vblank_state(&mut self) {
-        self.vblank_frames = self.vblank_frames.saturating_add(1);
-        self.vcount = 160;
-        self.io[0x06] = 160;
-        self.io[0x07] = 0;
-        self.io[0x04] |= 0x01;
-        self.run_dma_for_timing(1);
+        let pos = self.cycles % GBA_CYCLES_PER_FRAME;
+        let delta = if pos < GBA_VBLANK_START_CYCLE {
+            GBA_VBLANK_START_CYCLE - pos
+        } else {
+            GBA_CYCLES_PER_FRAME - pos + GBA_VBLANK_START_CYCLE
+        };
+        self.advance_cycles(delta);
         self.io[0x202] |= 0x01;
     }
 

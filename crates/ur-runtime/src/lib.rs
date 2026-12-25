@@ -8,6 +8,11 @@ pub use engine::{
     lift_target_cfg, run_target, run_target_diagnostic, run_target_with_trace,
     DiagnosticRunOutput, FrameCheckpoint, FramebufferSummary, RunConfig, RunReport, TraceEntry,
 };
+pub use platform::gba_clock::{
+    GBA_AUDIO_SAMPLE_RATE_HZ, GBA_CPU_HZ, GBA_CYCLES_PER_AUDIO_SAMPLE, GBA_CYCLES_PER_FRAME,
+    GBA_CYCLES_PER_HBLANK, GBA_CYCLES_PER_HVISIBLE, GBA_CYCLES_PER_SCANLINE, GBA_CYCLES_PER_STEP,
+    GBA_MAX_BLOCK_CYCLES, GBA_TOTAL_SCANLINES, GBA_VBLANK_START_CYCLE, GBA_VISIBLE_SCANLINES,
+};
 pub use platform::gba_mmio::{MmioStatus, TEST_TRAP_MMIO_0, TEST_TRAP_MMIO_1, TEST_TRAP_SWI};
 pub use stop_analysis::{LoopInsn, LoopReadObservation, StopAnalysis, StopCategory};
 pub use trap::{GapImpact, HardwareGap, PlatformEvent, ShimTrap, TrapKind};
@@ -95,8 +100,8 @@ mod tests {
 
         // Configure DISPSTAT LYC=3 and VCount IRQ enable (bit 5 = 0x20)
         gba.write_mem(0, 0x0400_0004, Width::W16, (3 << 8) | 0x20);
-        // Advance to scanline 3 (step_accum = 192, currently 128 -> +64)
-        gba.tick(64);
+        // Hardware scanline is 1232 cycles (3 * 1232 = 3696 cycles; currently 128 steps = 2048 cycles -> +103 steps = 1648 cycles).
+        gba.tick(103);
         assert_eq!(gba.vcount, 3);
         assert!((gba.io[0x04] & 0x04) != 0, "LYC match flag must be set");
         assert!((gba.io[0x202] & 0x04) != 0, "VCount IRQ flag must be set");
@@ -107,6 +112,51 @@ mod tests {
         assert_eq!(cpu.pc, 0x0300_1000);
         assert_eq!(cpu.gpr[14], BIOS_IRQ_RET);
         assert_eq!(cpu.cpsr_mode, 0x12);
+    }
+
+    #[test]
+    fn gba_single_clock_derives_ppu_timers_dma_and_audio_consistently() {
+        use crate::platform::gba::GbaPlatform;
+        use ur_ir::Width;
+
+        let mut gba = GbaPlatform::new(vec![0u8; 256]);
+        // Start cascaded 32-bit prescaler-1 timer (TM0 /1 + TM1 cascade).
+        gba.write_mem(0, 0x0400_0100, Width::W32, 0x0080_0000);
+        gba.write_mem(0, 0x0400_0104, Width::W32, 0x0084_0000);
+
+        // Prepare source words for HBlank DMA (DMA2, timing 2, repeat, 16-bit, src inc, dst inc)
+        // and VBlank DMA (DMA1, timing 1, non-repeat, 32-bit).
+        for i in 0..160u32 {
+            gba.write_mem(0, 0x0200_0000 + (i as u64) * 2, Width::W16, (i + 1) as u64);
+        }
+        gba.write_mem(0, 0x0200_1000, Width::W32, 0xDEAD_BEEF);
+
+        // DMA2: HBlank (timing=2<<12=0x2000), repeat (0x0200), enable (0x8000), count=1 halfword per visible line.
+        gba.write_mem(0, 0x0400_00C8, Width::W32, 0x0200_0000); // SAD
+        gba.write_mem(0, 0x0400_00CC, Width::W32, 0x0300_1000); // DAD
+        gba.write_mem(0, 0x0400_00D0, Width::W32, 0xA200_0001); // CNT_L=1, CNT_H=0xA200
+
+        // DMA1: VBlank (timing=1<<12=0x1000), 32-bit (0x0400), enable (0x8000), count=1 word.
+        gba.write_mem(0, 0x0400_00BC, Width::W32, 0x0200_1000); // SAD
+        gba.write_mem(0, 0x0400_00C0, Width::W32, 0x0300_2000); // DAD
+        gba.write_mem(0, 0x0400_00C4, Width::W32, 0x9400_0001); // CNT_L=1, CNT_H=0x9400
+
+        gba.advance_cycles(GBA_CYCLES_PER_FRAME);
+
+        assert_eq!(gba.cycles, 280_896);
+        assert_eq!(gba.vcount, 0);
+        assert_eq!(gba.vblank_frames, 1);
+        let tm0 = gba.read_mem(0, 0x0400_0100, Width::W16) as u32;
+        let tm1 = gba.read_mem(0, 0x0400_0104, Width::W16) as u32;
+        assert_eq!(tm0 | (tm1 << 16), GBA_CYCLES_PER_FRAME as u32);
+        // 160 visible lines -> HBlank DMA ran 160 times (last halfword == 160).
+        assert_eq!(gba.read_mem(0, 0x0300_1000 + 159 * 2, Width::W16), 160);
+        assert_eq!(gba.read_mem(0, 0x0300_1000 + 160 * 2, Width::W16), 0);
+        // VBlank DMA ran once.
+        assert_eq!(gba.read_mem(0, 0x0300_2000, Width::W32), 0xDEAD_BEEF);
+        // Audio sample clock derived from the same master cycle counter.
+        assert_eq!(gba.audio_samples_elapsed(), GBA_CYCLES_PER_FRAME / GBA_CYCLES_PER_AUDIO_SAMPLE);
+        assert_eq!(gba.audio_samples_elapsed(), 548);
     }
 
     #[test]

@@ -20,6 +20,17 @@ pub struct CpuState {
     pub pc: u64,
     pub thumb: bool,
     pub flags: Flags,
+    pub cpsr_mode: u8,
+    pub cpsr_irq_disable: bool,
+    pub cpsr_fiq_disable: bool,
+    pub spsr_irq: u32,
+    pub spsr_svc: u32,
+    pub banked_sp_usr: u32,
+    pub banked_lr_usr: u32,
+    pub banked_sp_irq: u32,
+    pub banked_lr_irq: u32,
+    pub banked_sp_svc: u32,
+    pub banked_lr_svc: u32,
     pub halted: bool,
     pub exit_code: Option<i64>,
     pub halt_reason: Option<String>,
@@ -34,9 +45,128 @@ impl CpuState {
             pc: entry_pc,
             thumb: false,
             flags: Flags::default(),
+            cpsr_mode: 0x1F,
+            cpsr_irq_disable: false,
+            cpsr_fiq_disable: false,
+            spsr_irq: 0x1F,
+            spsr_svc: 0x1F,
+            banked_sp_usr: 0x0300_7F00,
+            banked_lr_usr: 0,
+            banked_sp_irq: 0x0300_7FA0,
+            banked_lr_irq: 0,
+            banked_sp_svc: 0x0300_7FE0,
+            banked_lr_svc: 0,
             halted: false,
             exit_code: None,
             halt_reason: None,
+        }
+    }
+
+    pub fn read_cpsr(&self) -> u32 {
+        let mut v = (self.cpsr_mode & 0x1F) as u32;
+        if self.thumb {
+            v |= 1 << 5;
+        }
+        if self.cpsr_fiq_disable {
+            v |= 1 << 6;
+        }
+        if self.cpsr_irq_disable {
+            v |= 1 << 7;
+        }
+        if self.flags.v {
+            v |= 1 << 28;
+        }
+        if self.flags.c {
+            v |= 1 << 29;
+        }
+        if self.flags.z {
+            v |= 1 << 30;
+        }
+        if self.flags.n {
+            v |= 1 << 31;
+        }
+        v
+    }
+
+    pub fn read_psr(&self, spsr: bool) -> u32 {
+        if !spsr {
+            return self.read_cpsr();
+        }
+        match self.cpsr_mode & 0x1F {
+            0x12 => self.spsr_irq,
+            0x13 => self.spsr_svc,
+            _ => self.read_cpsr(),
+        }
+    }
+
+    pub fn switch_mode(&mut self, new_mode: u8) {
+        let old = self.cpsr_mode & 0x1F;
+        let dst = new_mode & 0x1F;
+        if old == dst {
+            return;
+        }
+        let sp = self.gpr[13] as u32;
+        let lr = self.gpr[14] as u32;
+        match old {
+            0x12 => {
+                self.banked_sp_irq = sp;
+                self.banked_lr_irq = lr;
+            }
+            0x13 => {
+                self.banked_sp_svc = sp;
+                self.banked_lr_svc = lr;
+            }
+            _ => {
+                self.banked_sp_usr = sp;
+                self.banked_lr_usr = lr;
+            }
+        }
+        let (new_sp, new_lr) = match dst {
+            0x12 => (self.banked_sp_irq, self.banked_lr_irq),
+            0x13 => (self.banked_sp_svc, self.banked_lr_svc),
+            _ => (self.banked_sp_usr, self.banked_lr_usr),
+        };
+        self.gpr[13] = new_sp as u64;
+        self.gpr[14] = new_lr as u64;
+        self.cpsr_mode = dst;
+    }
+
+    pub fn write_psr(&mut self, spsr: bool, field_mask: u8, val: u32) {
+        let mut mask = 0u32;
+        if (field_mask & 0x01) != 0 {
+            mask |= 0x0000_00FF;
+        }
+        if (field_mask & 0x02) != 0 {
+            mask |= 0x0000_FF00;
+        }
+        if (field_mask & 0x04) != 0 {
+            mask |= 0x00FF_0000;
+        }
+        if (field_mask & 0x08) != 0 {
+            mask |= 0xFF00_0000;
+        }
+        if spsr {
+            match self.cpsr_mode & 0x1F {
+                0x12 => self.spsr_irq = (self.spsr_irq & !mask) | (val & mask),
+                0x13 => self.spsr_svc = (self.spsr_svc & !mask) | (val & mask),
+                _ => {}
+            }
+            return;
+        }
+        if (field_mask & 0x01) != 0 {
+            self.switch_mode((val & 0x1F) as u8);
+            self.cpsr_fiq_disable = (val & (1 << 6)) != 0;
+            self.cpsr_irq_disable = (val & (1 << 7)) != 0;
+            // Bit 4 (0x10) indicates exception-return restore of Thumb T bit from SPSR.
+            if (field_mask & 0x10) != 0 {
+                self.thumb = (val & (1 << 5)) != 0;
+            }
+        }
+        if (field_mask & 0x08) != 0 {
+            self.flags.v = (val & (1 << 28)) != 0;
+            self.flags.c = (val & (1 << 29)) != 0;
+            self.flags.z = (val & (1 << 30)) != 0;
+            self.flags.n = (val & (1 << 31)) != 0;
         }
     }
 
@@ -107,10 +237,26 @@ impl CpuState {
                 let ovf = ((!(a ^ b)) & (a ^ r) & sign) != 0;
                 (r, carry, ovf)
             }
+            AluOp::Adc => {
+                let cin = self.flags.c as u128;
+                let sum = (a as u128) + (b as u128) + cin;
+                let r = (sum as u64) & mask;
+                let carry = (sum >> bits) != 0;
+                let ovf = ((!(a ^ b)) & (a ^ r) & sign) != 0;
+                (r, carry, ovf)
+            }
             AluOp::Sub | AluOp::Cmp => {
                 let r = a.wrapping_sub(b) & mask;
                 // Canonical ARM/inverted-borrow carry: true iff a >= b unsigned.
                 let carry = a >= b;
+                let ovf = ((a ^ b) & (a ^ r) & sign) != 0;
+                (r, carry, ovf)
+            }
+            AluOp::Sbc => {
+                let borrow = (!self.flags.c) as u128;
+                let sub = (b as u128) + borrow;
+                let r = a.wrapping_sub(sub as u64) & mask;
+                let carry = (a as u128) >= sub;
                 let ovf = ((a ^ b) & (a ^ r) & sign) != 0;
                 (r, carry, ovf)
             }
@@ -120,13 +266,21 @@ impl CpuState {
                 let ovf = ((b ^ a) & (b ^ r) & sign) != 0;
                 (r, carry, ovf)
             }
+            AluOp::Rsc => {
+                let borrow = (!self.flags.c) as u128;
+                let sub = (a as u128) + borrow;
+                let r = b.wrapping_sub(sub as u64) & mask;
+                let carry = (b as u128) >= sub;
+                let ovf = ((b ^ a) & (b ^ r) & sign) != 0;
+                (r, carry, ovf)
+            }
             AluOp::Mul => {
                 let r = a.wrapping_mul(b) & mask;
                 (r, self.flags.c, self.flags.v)
             }
             AluOp::And | AluOp::Tst => (a & b, self.flags.c, self.flags.v),
             AluOp::Orr => (a | b, self.flags.c, self.flags.v),
-            AluOp::Xor => (a ^ b, self.flags.c, self.flags.v),
+            AluOp::Xor | AluOp::Teq => (a ^ b, self.flags.c, self.flags.v),
             AluOp::Bic => (a & (!b & mask), self.flags.c, self.flags.v),
             AluOp::Not => ((!a) & mask, self.flags.c, self.flags.v),
             AluOp::Shl => {
@@ -238,5 +392,37 @@ mod tests {
         cpu.exec_alu(AluOp::Cmp, Width::W32, 10, 5, true);
         assert!(cpu.flags.c);
         assert!(cpu.eval_cond(Cond::Hi)); // JA / ARM HI
+    }
+
+    #[test]
+    fn arm_psr_banking_and_carry_alu() {
+        let mut cpu = CpuState::new(Arch::Arm7Tdmi, 0x0800_0000);
+        cpu.gpr[13] = 0x0300_7F00;
+        cpu.gpr[14] = 0x0800_1111;
+
+        // Switch SYS -> IRQ and update IRQ SP
+        cpu.write_psr(false, 0x01, 0x12 | 0x80);
+        assert_eq!(cpu.cpsr_mode, 0x12);
+        assert!(cpu.cpsr_irq_disable);
+        assert_eq!(cpu.gpr[13], 0x0300_7FA0);
+        cpu.gpr[13] = 0x0300_7F80;
+
+        // Restore SYS and check banked registers
+        cpu.write_psr(false, 0x01, 0x1F);
+        assert_eq!(cpu.gpr[13], 0x0300_7F00);
+        assert_eq!(cpu.gpr[14], 0x0800_1111);
+        assert_eq!(cpu.banked_sp_irq, 0x0300_7F80);
+
+        // ADC / SBC / RSC / TEQ
+        cpu.flags.c = true;
+        assert_eq!(cpu.exec_alu(AluOp::Adc, Width::W32, 0xFFFF_FFFF, 0, true), 0);
+        assert!(cpu.flags.c && cpu.flags.z);
+        cpu.flags.c = false;
+        assert_eq!(cpu.exec_alu(AluOp::Sbc, Width::W32, 10, 5, true), 4);
+        assert!(cpu.flags.c);
+        cpu.flags.c = false;
+        assert_eq!(cpu.exec_alu(AluOp::Rsc, Width::W32, 5, 10, true), 4);
+        cpu.exec_alu(AluOp::Teq, Width::W32, 0xAA, 0xAA, true);
+        assert!(cpu.flags.z);
     }
 }

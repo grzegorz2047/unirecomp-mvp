@@ -42,12 +42,14 @@ fn diagnose_all_with_aot_generates_complete_pack() {
     let index_md = fs::read_to_string(out_dir.join("INDEX.md")).unwrap();
     assert!(index_md.contains("demo_mode3/REPORT.md"));
     assert!(index_md.contains("demo_trap/REPORT.md"));
+    assert!(index_md.contains("demo_crt0_thumb/REPORT.md"));
     assert!(index_md.contains("demo_homebrew/REPORT.md"));
     assert!(index_md.contains("demo_folder/REPORT.md"));
 
     for (id, expect_fb) in [
         ("demo_mode3", true),
         ("demo_trap", true),
+        ("demo_crt0_thumb", true),
         ("demo_homebrew", true),
         ("demo_folder", false),
     ] {

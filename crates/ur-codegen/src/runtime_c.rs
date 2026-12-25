@@ -51,8 +51,11 @@ typedef enum {
 
 typedef enum {
     UR_ALU_ADD = 0,
+    UR_ALU_ADC,
     UR_ALU_SUB,
+    UR_ALU_SBC,
     UR_ALU_RSB,
+    UR_ALU_RSC,
     UR_ALU_MUL,
     UR_ALU_AND,
     UR_ALU_ORR,
@@ -64,6 +67,7 @@ typedef enum {
     UR_ALU_ROR,
     UR_ALU_CMP,
     UR_ALU_TST,
+    UR_ALU_TEQ,
     UR_ALU_NOT
 } UrAluOp;
 
@@ -81,6 +85,17 @@ typedef struct {
     uint64_t pc;
     bool thumb;
     UrFlags flags;
+    uint8_t cpsr_mode;
+    bool cpsr_irq_disable;
+    bool cpsr_fiq_disable;
+    uint32_t spsr_irq;
+    uint32_t spsr_svc;
+    uint32_t banked_sp_usr;
+    uint32_t banked_lr_usr;
+    uint32_t banked_sp_irq;
+    uint32_t banked_lr_irq;
+    uint32_t banked_sp_svc;
+    uint32_t banked_lr_svc;
     bool halted;
     bool has_exit_code;
     int64_t exit_code;
@@ -115,7 +130,87 @@ static inline void ur_cpu_init(UrCpu *cpu, UrArch arch, uint64_t entry_pc) {
     memset(cpu, 0, sizeof(*cpu));
     cpu->arch = arch;
     cpu->pc = entry_pc;
+    cpu->cpsr_mode = 0x1Fu;
+    cpu->spsr_irq = 0x1Fu;
+    cpu->spsr_svc = 0x1Fu;
+    cpu->banked_sp_usr = 0x03007F00u;
+    cpu->banked_sp_irq = 0x03007FA0u;
+    cpu->banked_sp_svc = 0x03007FE0u;
     cpu->halt_reason = "";
+}
+
+static inline uint32_t ur_cpu_read_cpsr(const UrCpu *cpu) {
+    uint32_t v = (uint32_t)(cpu->cpsr_mode & 0x1Fu);
+    if (cpu->thumb) v |= (1u << 5);
+    if (cpu->cpsr_fiq_disable) v |= (1u << 6);
+    if (cpu->cpsr_irq_disable) v |= (1u << 7);
+    if (cpu->flags.v) v |= (1u << 28);
+    if (cpu->flags.c) v |= (1u << 29);
+    if (cpu->flags.z) v |= (1u << 30);
+    if (cpu->flags.n) v |= (1u << 31);
+    return v;
+}
+
+static inline uint32_t ur_cpu_read_psr(const UrCpu *cpu, bool spsr) {
+    if (!spsr) return ur_cpu_read_cpsr(cpu);
+    uint8_t m = (uint8_t)(cpu->cpsr_mode & 0x1Fu);
+    if (m == 0x12u) return cpu->spsr_irq;
+    if (m == 0x13u) return cpu->spsr_svc;
+    return ur_cpu_read_cpsr(cpu);
+}
+
+static inline void ur_cpu_switch_mode(UrCpu *cpu, uint8_t new_mode) {
+    uint8_t old_m = (uint8_t)(cpu->cpsr_mode & 0x1Fu);
+    uint8_t dst_m = (uint8_t)(new_mode & 0x1Fu);
+    if (old_m == dst_m) return;
+    uint32_t sp = (uint32_t)cpu->gpr[13];
+    uint32_t lr = (uint32_t)cpu->gpr[14];
+    if (old_m == 0x12u) {
+        cpu->banked_sp_irq = sp; cpu->banked_lr_irq = lr;
+    } else if (old_m == 0x13u) {
+        cpu->banked_sp_svc = sp; cpu->banked_lr_svc = lr;
+    } else {
+        cpu->banked_sp_usr = sp; cpu->banked_lr_usr = lr;
+    }
+    if (dst_m == 0x12u) {
+        cpu->gpr[13] = (uint64_t)cpu->banked_sp_irq;
+        cpu->gpr[14] = (uint64_t)cpu->banked_lr_irq;
+    } else if (dst_m == 0x13u) {
+        cpu->gpr[13] = (uint64_t)cpu->banked_sp_svc;
+        cpu->gpr[14] = (uint64_t)cpu->banked_lr_svc;
+    } else {
+        cpu->gpr[13] = (uint64_t)cpu->banked_sp_usr;
+        cpu->gpr[14] = (uint64_t)cpu->banked_lr_usr;
+    }
+    cpu->cpsr_mode = dst_m;
+}
+
+static inline void ur_cpu_write_psr(UrCpu *cpu, bool spsr, uint8_t field_mask, uint32_t val) {
+    uint32_t mask = 0u;
+    if ((field_mask & 0x01u) != 0u) mask |= 0x000000FFu;
+    if ((field_mask & 0x02u) != 0u) mask |= 0x0000FF00u;
+    if ((field_mask & 0x04u) != 0u) mask |= 0x00FF0000u;
+    if ((field_mask & 0x08u) != 0u) mask |= 0xFF000000u;
+    if (spsr) {
+        uint8_t m = (uint8_t)(cpu->cpsr_mode & 0x1Fu);
+        if (m == 0x12u) cpu->spsr_irq = (cpu->spsr_irq & ~mask) | (val & mask);
+        else if (m == 0x13u) cpu->spsr_svc = (cpu->spsr_svc & ~mask) | (val & mask);
+        return;
+    }
+    if ((field_mask & 0x01u) != 0u) {
+        ur_cpu_switch_mode(cpu, (uint8_t)(val & 0x1Fu));
+        cpu->cpsr_fiq_disable = (val & (1u << 6)) != 0u;
+        cpu->cpsr_irq_disable = (val & (1u << 7)) != 0u;
+        if ((field_mask & 0x10u) != 0u) {
+            cpu->thumb = (val & (1u << 5)) != 0u;
+        }
+    }
+    if ((field_mask & 0x08u) != 0u) {
+        cpu->flags.v = (val & (1u << 28)) != 0u;
+        cpu->flags.c = (val & (1u << 29)) != 0u;
+        cpu->flags.z = (val & (1u << 30)) != 0u;
+        cpu->flags.n = (val & (1u << 31)) != 0u;
+    }
 }
 
 static inline void ur_write_gpr(UrCpu *cpu, uint8_t idx, UrWidth w, uint64_t val) {
@@ -181,6 +276,18 @@ static inline uint64_t ur_alu(UrCpu *cpu, UrAluOp op, UrWidth w, uint64_t lhs, u
             v = ((~(a ^ b)) & (a ^ r) & sign) != 0;
             break;
         }
+        case UR_ALU_ADC: {
+            uint64_t cin = cpu->flags.c ? 1ULL : 0ULL;
+            uint64_t s1 = (a + b) & mask;
+            r = (s1 + cin) & mask;
+            if (w == UR_W64) {
+                c = (s1 < a) || (r < s1);
+            } else {
+                c = ((a + b + cin) >> bits) != 0;
+            }
+            v = ((~(a ^ b)) & (a ^ r) & sign) != 0;
+            break;
+        }
         case UR_ALU_SUB:
         case UR_ALU_CMP: {
             r = (a - b) & mask;
@@ -188,9 +295,23 @@ static inline uint64_t ur_alu(UrCpu *cpu, UrAluOp op, UrWidth w, uint64_t lhs, u
             v = ((a ^ b) & (a ^ r) & sign) != 0;
             break;
         }
+        case UR_ALU_SBC: {
+            uint64_t bin = cpu->flags.c ? 0ULL : 1ULL;
+            r = (a - b - bin) & mask;
+            c = (a > b) || (a == b && bin == 0ULL);
+            v = ((a ^ b) & (a ^ r) & sign) != 0;
+            break;
+        }
         case UR_ALU_RSB: {
             r = (b - a) & mask;
             c = (b >= a);
+            v = ((b ^ a) & (b ^ r) & sign) != 0;
+            break;
+        }
+        case UR_ALU_RSC: {
+            uint64_t bin = cpu->flags.c ? 0ULL : 1ULL;
+            r = (b - a - bin) & mask;
+            c = (b > a) || (b == a && bin == 0ULL);
             v = ((b ^ a) & (b ^ r) & sign) != 0;
             break;
         }
@@ -205,6 +326,7 @@ static inline uint64_t ur_alu(UrCpu *cpu, UrAluOp op, UrWidth w, uint64_t lhs, u
             r = a | b;
             break;
         case UR_ALU_XOR:
+        case UR_ALU_TEQ:
             r = a ^ b;
             break;
         case UR_ALU_BIC:
@@ -500,6 +622,11 @@ static inline const char *ur_gba_mmio_hint(uint64_t addr) {
     if (addr == 0x04000004ULL) return "DISPSTAT (General LCD Status)";
     if (addr == 0x04000006ULL) return "VCOUNT (Vertical Counter)";
     if (addr >= 0x04000008ULL && addr <= 0x0400000FULL) return "BGxCNT (Background Control)";
+    if (addr >= 0x04000010ULL && addr <= 0x0400001FULL) return "BGxHOFS/VOFS (Background Scroll)";
+    if (addr >= 0x04000020ULL && addr <= 0x0400003FULL) return "BG2/BG3 Affine Parameters";
+    if (addr >= 0x04000040ULL && addr <= 0x0400004BULL) return "WIN0/WIN1/WININ/WINOUT (Windowing)";
+    if (addr >= 0x0400004CULL && addr <= 0x0400004DULL) return "MOSAIC (Mosaic Size)";
+    if (addr >= 0x04000050ULL && addr <= 0x04000055ULL) return "BLDCNT/BLDALPHA/BLDY (Color Blending)";
     if (addr >= 0x04000060ULL && addr <= 0x0400007FULL) return "PSG Sound Channel 1-4";
     if (addr == 0x04000080ULL) return "SOUNDCNT_L (Sound Control L/R)";
     if (addr == 0x04000082ULL) return "SOUNDCNT_H (Direct Sound Control)";
@@ -508,26 +635,34 @@ static inline const char *ur_gba_mmio_hint(uint64_t addr) {
     if (addr >= 0x040000A4ULL && addr <= 0x040000A7ULL) return "FIFO_B (Direct Sound B FIFO)";
     if (addr >= 0x040000B0ULL && addr <= 0x040000DFULL) return "DMA0-DMA3 Registers";
     if (addr >= 0x04000100ULL && addr <= 0x0400010FULL) return "TM0-TM3 Timer Registers";
+    if (addr >= 0x04000120ULL && addr <= 0x0400012FULL) return "SIO (Serial Communication)";
     if (addr == 0x04000130ULL) return "KEYINPUT (Button Status)";
     if (addr == 0x04000132ULL) return "KEYCNT (Keypad Interrupt Control)";
     if (addr == 0x04000200ULL) return "IE (Interrupt Enable)";
     if (addr == 0x04000202ULL) return "IF (Interrupt Request Flags)";
+    if (addr == 0x04000204ULL) return "WAITCNT (Game Pak Waitstate Control)";
     if (addr == 0x04000208ULL) return "IME (Interrupt Master Enable)";
+    if (addr == 0x04000300ULL) return "POSTFLG (Post Boot Flag)";
+    if (addr == 0x04000301ULL) return "HALTCNT (Power Down Control)";
     return "Unknown GBA MMIO Register";
 }
 
 static inline const char *ur_gba_swi_hint(uint32_t id) {
     switch (id) {
         case 0x00: return "SoftReset";
+        case 0x01: return "RegisterRamReset";
         case 0x02: return "Halt";
         case 0x04: return "IntrWait";
         case 0x05: return "VBlankIntrWait";
         case 0x06: return "Div";
+        case 0x07: return "DivArm";
         case 0x08: return "Sqrt";
         case 0x0B: return "CpuSet";
         case 0x0C: return "CpuFastSet";
         case 0x11: return "LZ77UnCompWram";
         case 0x12: return "LZ77UnCompVram";
+        case 0x14: return "RLUnCompWram";
+        case 0x15: return "RLUnCompVram";
         case 0x1F: return "MidiKey2Freq (Audio BIOS)";
         default:   return "Unknown GBA BIOS SWI";
     }
@@ -573,13 +708,15 @@ static inline void ur_record_unimpl_opcode(UrCpu *cpu, UrTrapList *traps, uint64
 
 /* --- GBA Platform --- */
 
-#define UR_GBA_EWRAM_BASE 0x02000000ULL
-#define UR_GBA_IWRAM_BASE 0x03000000ULL
-#define UR_GBA_IO_BASE    0x04000000ULL
-#define UR_GBA_PAL_BASE   0x05000000ULL
-#define UR_GBA_VRAM_BASE  0x06000000ULL
-#define UR_GBA_OAM_BASE   0x07000000ULL
-#define UR_GBA_ROM_BASE   0x08000000ULL
+#define UR_GBA_EWRAM_BASE   0x02000000ULL
+#define UR_GBA_IWRAM_BASE   0x03000000ULL
+#define UR_GBA_IO_BASE      0x04000000ULL
+#define UR_GBA_PAL_BASE     0x05000000ULL
+#define UR_GBA_VRAM_BASE    0x06000000ULL
+#define UR_GBA_OAM_BASE     0x07000000ULL
+#define UR_GBA_ROM_BASE     0x08000000ULL
+#define UR_GBA_SRAM_BASE    0x0E000000ULL
+#define UR_GBA_BIOS_IRQ_RET 0x00000138ULL
 
 typedef struct {
     uint8_t ewram[256u * 1024u];
@@ -588,11 +725,13 @@ typedef struct {
     uint8_t pal[1024u];
     uint8_t vram[96u * 1024u];
     uint8_t oam[1024u];
+    uint8_t sram[64u * 1024u];
     const uint8_t *rom;
     size_t rom_len;
     uint32_t frames_presented;
     uint16_t vcount;
     uint64_t step_accum;
+    bool vblank_irq_pending;
     UrTrapList traps;
 } UrGba;
 
@@ -605,7 +744,12 @@ static inline void ur_gba_init(UrGba *g, const uint8_t *rom, size_t rom_len) {
 }
 
 static inline bool ur_gba_io_known(uint64_t off) {
-    return (off <= 0x07ULL) || (off >= 0xD4ULL && off <= 0xDFULL) || (off >= 0x130ULL && off <= 0x131ULL);
+    return (off <= 0x55ULL)
+        || (off >= 0xB0ULL && off <= 0xDFULL)
+        || (off >= 0x100ULL && off <= 0x10FULL)
+        || (off >= 0x130ULL && off <= 0x133ULL)
+        || (off >= 0x200ULL && off <= 0x209ULL)
+        || (off >= 0x300ULL && off <= 0x301ULL);
 }
 
 static inline void ur_gba_record_mmio_trap(UrGba *g, uint64_t pc, uint64_t addr, const char *access) {
@@ -620,35 +764,57 @@ static inline void ur_gba_record_mmio_trap(UrGba *g, uint64_t pc, uint64_t addr,
 
 static inline uint8_t ur_gba_read_byte_pure(const UrGba *g, uint64_t addr) {
     uint64_t a = addr & 0xFFFFFFFFULL;
-    if (a >= UR_GBA_ROM_BASE && a < UR_GBA_ROM_BASE + 0x02000000ULL) {
-        size_t off = (size_t)(a - UR_GBA_ROM_BASE);
-        return (off < g->rom_len) ? g->rom[off] : 0u;
-    } else if (a >= UR_GBA_EWRAM_BASE && a < UR_GBA_EWRAM_BASE + 0x40000ULL) {
-        return g->ewram[a - UR_GBA_EWRAM_BASE];
-    } else if (a >= UR_GBA_IWRAM_BASE && a < UR_GBA_IWRAM_BASE + 0x8000ULL) {
-        return g->iwram[a - UR_GBA_IWRAM_BASE];
+    if (a < 0x4000ULL) {
+        return 0u;
+    } else if (a >= UR_GBA_EWRAM_BASE && a < 0x03000000ULL) {
+        return g->ewram[(a - UR_GBA_EWRAM_BASE) & 0x3FFFFULL];
+    } else if (a >= UR_GBA_IWRAM_BASE && a < 0x04000000ULL) {
+        return g->iwram[(a - UR_GBA_IWRAM_BASE) & 0x7FFFULL];
     } else if (a >= UR_GBA_IO_BASE && a < UR_GBA_IO_BASE + 0x400ULL) {
         return g->io[a - UR_GBA_IO_BASE];
-    } else if (a >= UR_GBA_PAL_BASE && a < UR_GBA_PAL_BASE + 0x400ULL) {
-        return g->pal[a - UR_GBA_PAL_BASE];
-    } else if (a >= UR_GBA_VRAM_BASE && a < UR_GBA_VRAM_BASE + 0x18000ULL) {
-        return g->vram[a - UR_GBA_VRAM_BASE];
-    } else if (a >= UR_GBA_OAM_BASE && a < UR_GBA_OAM_BASE + 0x400ULL) {
-        return g->oam[a - UR_GBA_OAM_BASE];
+    } else if (a >= UR_GBA_PAL_BASE && a < 0x06000000ULL) {
+        return g->pal[(a - UR_GBA_PAL_BASE) & 0x3FFULL];
+    } else if (a >= UR_GBA_VRAM_BASE && a < 0x07000000ULL) {
+        size_t off = (size_t)((a - UR_GBA_VRAM_BASE) & 0x1FFFFULL);
+        if (off >= 0x18000u) off -= 0x8000u;
+        return g->vram[off];
+    } else if (a >= UR_GBA_OAM_BASE && a < 0x08000000ULL) {
+        return g->oam[(a - UR_GBA_OAM_BASE) & 0x3FFULL];
+    } else if (a >= UR_GBA_ROM_BASE && a < 0x0E000000ULL) {
+        size_t off = (size_t)((a - UR_GBA_ROM_BASE) & 0x01FFFFFFULL);
+        return (off < g->rom_len) ? g->rom[off] : 0u;
+    } else if (a >= UR_GBA_SRAM_BASE && a < 0x0E020000ULL) {
+        return g->sram[(a - UR_GBA_SRAM_BASE) & 0xFFFFULL];
     }
     return 0u;
 }
 
+static inline uint32_t ur_gba_read_u32_pure(const UrGba *g, uint64_t addr) {
+    return (uint32_t)ur_gba_read_byte_pure(g, addr)
+        | ((uint32_t)ur_gba_read_byte_pure(g, addr + 1ULL) << 8)
+        | ((uint32_t)ur_gba_read_byte_pure(g, addr + 2ULL) << 16)
+        | ((uint32_t)ur_gba_read_byte_pure(g, addr + 3ULL) << 24);
+}
+
 static inline void ur_gba_tick(UrGba *g, uint64_t steps) {
+    uint64_t prev_accum = g->step_accum;
+    uint16_t prev_line = g->vcount;
     g->step_accum += steps;
-    uint16_t line = (uint16_t)((g->step_accum / 64ULL) % 228ULL);
-    g->vcount = line;
-    g->io[0x06] = (uint8_t)(line & 0xFFu);
-    g->io[0x07] = (uint8_t)((line >> 8) & 0xFFu);
-    if (line >= 160u) {
+    uint16_t new_line = (uint16_t)((g->step_accum / 64ULL) % 228ULL);
+    bool crossed_frame = (g->step_accum / (64ULL * 228ULL)) > (prev_accum / (64ULL * 228ULL));
+    g->vcount = new_line;
+    g->io[0x06] = (uint8_t)(new_line & 0xFFu);
+    g->io[0x07] = (uint8_t)((new_line >> 8) & 0xFFu);
+    if (new_line >= 160u) {
         g->io[0x04] |= 0x01u;
     } else {
         g->io[0x04] &= (uint8_t)~0x01u;
+    }
+    if ((prev_line < 160u && new_line >= 160u) || crossed_frame) {
+        g->io[0x202] |= 0x01u;
+        if ((g->io[0x04] & 0x08u) != 0u) {
+            g->vblank_irq_pending = true;
+        }
     }
 }
 
@@ -669,21 +835,36 @@ static inline uint64_t ur_gba_read(UrGba *g, uint64_t pc, uint64_t addr, UrWidth
 
 static inline void ur_gba_write(UrGba *g, uint64_t pc, uint64_t addr, UrWidth w, uint64_t val);
 
-static inline void ur_gba_maybe_dma3(UrGba *g) {
-    uint32_t sad = (uint32_t)g->io[0xD4] | ((uint32_t)g->io[0xD5] << 8) | ((uint32_t)g->io[0xD6] << 16) | ((uint32_t)g->io[0xD7] << 24);
-    uint32_t dad = (uint32_t)g->io[0xD8] | ((uint32_t)g->io[0xD9] << 8) | ((uint32_t)g->io[0xDA] << 16) | ((uint32_t)g->io[0xDB] << 24);
-    uint32_t cnt_l = (uint32_t)g->io[0xDC] | ((uint32_t)g->io[0xDD] << 8);
-    uint16_t cnt_h = (uint16_t)((uint16_t)g->io[0xDE] | ((uint16_t)g->io[0xDF] << 8));
+static inline void ur_gba_maybe_dma(UrGba *g, size_t ch) {
+    size_t base = 0xB0u + ch * 12u;
+    uint32_t sad = (uint32_t)g->io[base] | ((uint32_t)g->io[base + 1] << 8) | ((uint32_t)g->io[base + 2] << 16) | ((uint32_t)g->io[base + 3] << 24);
+    uint32_t dad = (uint32_t)g->io[base + 4] | ((uint32_t)g->io[base + 5] << 8) | ((uint32_t)g->io[base + 6] << 16) | ((uint32_t)g->io[base + 7] << 24);
+    uint32_t cnt_l = (uint32_t)g->io[base + 8] | ((uint32_t)g->io[base + 9] << 8);
+    uint16_t cnt_h = (uint16_t)((uint16_t)g->io[base + 10] | ((uint16_t)g->io[base + 11] << 8));
     if ((cnt_h & 0x8000u) == 0u) return;
-    uint32_t count = (cnt_l == 0u) ? 0x10000u : cnt_l;
+    if (((cnt_h >> 12) & 3u) != 0u) return;
+    uint32_t max_cnt = (ch == 3u) ? 0x10000u : 0x4000u;
+    uint32_t count = (cnt_l == 0u) ? max_cnt : (cnt_l & (max_cnt - 1u));
+    if (count == 0u) count = max_cnt;
     bool word32 = (cnt_h & 0x0400u) != 0u;
-    uint64_t step = word32 ? 4ULL : 2ULL;
+    int64_t step = word32 ? 4 : 2;
     UrWidth w = word32 ? UR_W32 : UR_W16;
+    uint16_t dst_ctrl = (uint16_t)((cnt_h >> 5) & 3u);
+    uint16_t src_ctrl = (uint16_t)((cnt_h >> 7) & 3u);
+    int64_t src_delta = (src_ctrl == 1u) ? -step : ((src_ctrl == 2u) ? 0 : step);
+    int64_t dst_delta = (dst_ctrl == 1u) ? -step : ((dst_ctrl == 2u) ? 0 : step);
+    uint64_t s_addr = (uint64_t)sad;
+    uint64_t d_addr = (uint64_t)dad;
     for (uint32_t i = 0; i < count; i++) {
-        uint64_t v = ur_gba_read(g, 0, (uint64_t)sad + (uint64_t)i * step, w);
-        ur_gba_write(g, 0, (uint64_t)dad + (uint64_t)i * step, w, v);
+        uint64_t v = ur_gba_read(g, 0, s_addr, w);
+        ur_gba_write(g, 0, d_addr, w, v);
+        s_addr = (uint64_t)(uint32_t)((int64_t)s_addr + src_delta);
+        d_addr = (uint64_t)(uint32_t)((int64_t)d_addr + dst_delta);
     }
-    g->io[0xDF] &= (uint8_t)~0x80u;
+    if ((cnt_h & 0x4000u) != 0u) {
+        g->io[0x203] |= (uint8_t)(1u << ch);
+    }
+    g->io[base + 11] &= (uint8_t)~0x80u;
 }
 
 static inline void ur_gba_write(UrGba *g, uint64_t pc, uint64_t addr, UrWidth w, uint64_t val) {
@@ -695,43 +876,165 @@ static inline void ur_gba_write(UrGba *g, uint64_t pc, uint64_t addr, UrWidth w,
             ur_gba_record_mmio_trap(g, pc, a, "write");
         }
         for (size_t i = 0; i < n; i++) {
-            if (off + i < sizeof(g->io)) {
-                g->io[off + i] = (uint8_t)((val >> (i * 8u)) & 0xFFu);
+            size_t idx = off + i;
+            if (idx < sizeof(g->io)) {
+                uint8_t b = (uint8_t)((val >> (i * 8u)) & 0xFFu);
+                if (idx == 0x202u || idx == 0x203u) {
+                    g->io[idx] &= (uint8_t)~b;
+                } else {
+                    g->io[idx] = b;
+                }
             }
         }
-        if (off <= 0xDFu && off + n > 0xDEu) {
-            ur_gba_maybe_dma3(g);
+        for (size_t ch = 0; ch < 4u; ch++) {
+            size_t cnt_h_lo = 0xB0u + ch * 12u + 10u;
+            if (off <= cnt_h_lo + 1u && off + n > cnt_h_lo) {
+                ur_gba_maybe_dma(g, ch);
+            }
         }
         return;
     }
     for (size_t i = 0; i < n; i++) {
         uint64_t ea = (a + i) & 0xFFFFFFFFULL;
         uint8_t b = (uint8_t)((val >> (i * 8u)) & 0xFFu);
-        if (ea >= UR_GBA_EWRAM_BASE && ea < UR_GBA_EWRAM_BASE + 0x40000ULL) {
-            g->ewram[ea - UR_GBA_EWRAM_BASE] = b;
-        } else if (ea >= UR_GBA_IWRAM_BASE && ea < UR_GBA_IWRAM_BASE + 0x8000ULL) {
-            g->iwram[ea - UR_GBA_IWRAM_BASE] = b;
-        } else if (ea >= UR_GBA_PAL_BASE && ea < UR_GBA_PAL_BASE + 0x400ULL) {
-            g->pal[ea - UR_GBA_PAL_BASE] = b;
-        } else if (ea >= UR_GBA_VRAM_BASE && ea < UR_GBA_VRAM_BASE + 0x18000ULL) {
-            g->vram[ea - UR_GBA_VRAM_BASE] = b;
-        } else if (ea >= UR_GBA_OAM_BASE && ea < UR_GBA_OAM_BASE + 0x400ULL) {
-            g->oam[ea - UR_GBA_OAM_BASE] = b;
+        if (ea >= UR_GBA_EWRAM_BASE && ea < 0x03000000ULL) {
+            g->ewram[(ea - UR_GBA_EWRAM_BASE) & 0x3FFFFULL] = b;
+        } else if (ea >= UR_GBA_IWRAM_BASE && ea < 0x04000000ULL) {
+            g->iwram[(ea - UR_GBA_IWRAM_BASE) & 0x7FFFULL] = b;
+        } else if (ea >= UR_GBA_PAL_BASE && ea < 0x06000000ULL) {
+            g->pal[(ea - UR_GBA_PAL_BASE) & 0x3FFULL] = b;
+        } else if (ea >= UR_GBA_VRAM_BASE && ea < 0x07000000ULL) {
+            size_t voff = (size_t)((ea - UR_GBA_VRAM_BASE) & 0x1FFFFULL);
+            if (voff >= 0x18000u) voff -= 0x8000u;
+            g->vram[voff] = b;
+        } else if (ea >= UR_GBA_OAM_BASE && ea < 0x08000000ULL) {
+            g->oam[(ea - UR_GBA_OAM_BASE) & 0x3FFULL] = b;
+        } else if (ea >= UR_GBA_SRAM_BASE && ea < 0x0E020000ULL) {
+            g->sram[(ea - UR_GBA_SRAM_BASE) & 0xFFFFULL] = b;
         } else if (i == 0u) {
             ur_traps_push(&g->traps, "unmapped_memory", pc, a, "write", "Unmapped GBA bus write");
         }
     }
 }
 
+static inline void ur_gba_decomp_write(UrGba *g, uint64_t dst, size_t off, uint8_t b, bool vram_mode, bool *has_pending, uint8_t *pending) {
+    if (!vram_mode) {
+        ur_gba_write(g, 0, dst + (uint64_t)off, UR_W8, (uint64_t)b);
+    } else if (*has_pending) {
+        uint64_t hw = (uint64_t)(*pending) | ((uint64_t)b << 8);
+        ur_gba_write(g, 0, dst + (uint64_t)(off - 1u), UR_W16, hw);
+        *has_pending = false;
+    } else {
+        *pending = b;
+        *has_pending = true;
+    }
+}
+
+static inline void ur_gba_swi_lz77(UrGba *g, uint64_t src, uint64_t dst, bool vram_mode) {
+    uint32_t hdr = ur_gba_read_u32_pure(g, src);
+    size_t decomp_len = (size_t)(hdr >> 8);
+    if (decomp_len == 0u || decomp_len > 256u * 1024u) return;
+    uint8_t *out = (uint8_t *)calloc(decomp_len, 1u);
+    if (!out) return;
+    uint64_t s = src + 4ULL;
+    size_t written = 0u;
+    bool has_pending = false;
+    uint8_t pending = 0u;
+    while (written < decomp_len) {
+        uint8_t flags = ur_gba_read_byte_pure(g, s++);
+        for (int bit = 0; bit < 8 && written < decomp_len; bit++) {
+            if ((flags & (0x80u >> bit)) == 0u) {
+                uint8_t b = ur_gba_read_byte_pure(g, s++);
+                out[written] = b;
+                ur_gba_decomp_write(g, dst, written, b, vram_mode, &has_pending, &pending);
+                written++;
+            } else {
+                size_t b1 = (size_t)ur_gba_read_byte_pure(g, s++);
+                size_t b2 = (size_t)ur_gba_read_byte_pure(g, s++);
+                size_t len = (b1 >> 4) + 3u;
+                size_t disp = (((b1 & 0x0Fu) << 8) | b2) + 1u;
+                for (size_t k = 0; k < len && written < decomp_len; k++) {
+                    uint8_t b = (disp <= written) ? out[written - disp] : 0u;
+                    out[written] = b;
+                    ur_gba_decomp_write(g, dst, written, b, vram_mode, &has_pending, &pending);
+                    written++;
+                }
+            }
+        }
+    }
+    free(out);
+}
+
+static inline void ur_gba_swi_rl(UrGba *g, uint64_t src, uint64_t dst, bool vram_mode) {
+    uint32_t hdr = ur_gba_read_u32_pure(g, src);
+    size_t decomp_len = (size_t)(hdr >> 8);
+    if (decomp_len == 0u || decomp_len > 256u * 1024u) return;
+    uint64_t s = src + 4ULL;
+    size_t written = 0u;
+    bool has_pending = false;
+    uint8_t pending = 0u;
+    while (written < decomp_len) {
+        uint8_t flag = ur_gba_read_byte_pure(g, s++);
+        if ((flag & 0x80u) == 0u) {
+            size_t len = (size_t)(flag & 0x7Fu) + 1u;
+            for (size_t k = 0; k < len && written < decomp_len; k++) {
+                uint8_t b = ur_gba_read_byte_pure(g, s++);
+                ur_gba_decomp_write(g, dst, written, b, vram_mode, &has_pending, &pending);
+                written++;
+            }
+        } else {
+            size_t len = (size_t)(flag & 0x7Fu) + 3u;
+            uint8_t b = ur_gba_read_byte_pure(g, s++);
+            for (size_t k = 0; k < len && written < decomp_len; k++) {
+                ur_gba_decomp_write(g, dst, written, b, vram_mode, &has_pending, &pending);
+                written++;
+            }
+        }
+    }
+}
+
+static inline void ur_gba_trigger_vblank(UrGba *g) {
+    g->vcount = 160u;
+    g->io[0x06] = 160u;
+    g->io[0x07] = 0u;
+    g->io[0x04] |= 0x01u;
+    g->io[0x202] |= 0x01u;
+    g->vblank_irq_pending = true;
+}
+
 static inline void ur_gba_swi(UrGba *g, uint64_t pc, uint32_t swi_num, UrCpu *cpu, uint32_t max_frames) {
     uint32_t num = swi_num & 0xFFu;
     switch (num) {
-        case 0x05u:
-            g->frames_presented++;
-            g->vcount = 160u;
-            g->io[0x06] = 160u;
-            g->io[0x07] = 0u;
-            g->io[0x04] |= 0x01u;
+        case 0x00u:
+            cpu->halted = true;
+            cpu->has_exit_code = true;
+            cpu->exit_code = 0;
+            cpu->halt_reason = "SoftReset (SWI 0x00)";
+            break;
+        case 0x01u: {
+            uint8_t flags = (uint8_t)cpu->gpr[0];
+            if ((flags & 0x01u) != 0u) memset(g->ewram, 0, sizeof(g->ewram));
+            if ((flags & 0x02u) != 0u) memset(g->iwram, 0, 0x7E00u);
+            if ((flags & 0x04u) != 0u) memset(g->pal, 0, sizeof(g->pal));
+            if ((flags & 0x08u) != 0u) memset(g->vram, 0, sizeof(g->vram));
+            if ((flags & 0x10u) != 0u) memset(g->oam, 0, sizeof(g->oam));
+            if ((flags & 0x20u) != 0u) memset(g->io + 0x120, 0, 0x10u);
+            if ((flags & 0x40u) != 0u) memset(g->io + 0x60, 0, 0x48u);
+            if ((flags & 0x80u) != 0u) {
+                memset(g->io, 0, 0x60u);
+                memset(g->io + 0xB0, 0, 0x70u);
+                memset(g->io + 0x200, 0, 0x0Au);
+            }
+            break;
+        }
+        case 0x02u:
+            ur_gba_trigger_vblank(g);
+            break;
+        case 0x04u: {
+            uint32_t flags = (uint32_t)cpu->gpr[1];
+            ur_gba_trigger_vblank(g);
+            g->iwram[0x7FF8] |= 0x01u;
+            if ((flags & 1u) != 0u) g->frames_presented++;
             if (g->frames_presented >= max_frames) {
                 cpu->halted = true;
                 cpu->has_exit_code = true;
@@ -739,9 +1042,22 @@ static inline void ur_gba_swi(UrGba *g, uint64_t pc, uint32_t swi_num, UrCpu *cp
                 cpu->halt_reason = "reached max_frames";
             }
             break;
-        case 0x06u: {
-            int32_t n = (int32_t)(uint32_t)cpu->gpr[0];
-            int32_t d = (int32_t)(uint32_t)cpu->gpr[1];
+        }
+        case 0x05u:
+            g->frames_presented++;
+            ur_gba_trigger_vblank(g);
+            g->iwram[0x7FF8] |= 0x01u;
+            if (g->frames_presented >= max_frames) {
+                cpu->halted = true;
+                cpu->has_exit_code = true;
+                cpu->exit_code = 0;
+                cpu->halt_reason = "reached max_frames";
+            }
+            break;
+        case 0x06u:
+        case 0x07u: {
+            int32_t n = (num == 0x07u) ? (int32_t)(uint32_t)cpu->gpr[1] : (int32_t)(uint32_t)cpu->gpr[0];
+            int32_t d = (num == 0x07u) ? (int32_t)(uint32_t)cpu->gpr[0] : (int32_t)(uint32_t)cpu->gpr[1];
             if (d != 0) {
                 int32_t q = (n == INT32_MIN && d == -1) ? INT32_MIN : (n / d);
                 int32_t r = (n == INT32_MIN && d == -1) ? 0 : (n % d);
@@ -784,9 +1100,204 @@ static inline void ur_gba_swi(UrGba *g, uint64_t pc, uint32_t swi_num, UrCpu *cp
             }
             break;
         }
+        case 0x11u:
+        case 0x12u:
+            ur_gba_swi_lz77(g, cpu->gpr[0] & 0xFFFFFFFFULL, cpu->gpr[1] & 0xFFFFFFFFULL, num == 0x12u);
+            break;
+        case 0x14u:
+        case 0x15u:
+            ur_gba_swi_rl(g, cpu->gpr[0] & 0xFFFFFFFFULL, cpu->gpr[1] & 0xFFFFFFFFULL, num == 0x15u);
+            break;
         default:
             ur_traps_push(&g->traps, "unimplemented_syscall", pc, (uint64_t)num, "swi", ur_gba_swi_hint(num));
             break;
+    }
+}
+
+static inline void ur_gba_irq_hook(UrGba *g, UrCpu *cpu) {
+    if (cpu->pc == UR_GBA_BIOS_IRQ_RET) {
+        uint64_t sp = cpu->gpr[13];
+        cpu->gpr[0] = (uint64_t)ur_gba_read_u32_pure(g, sp);
+        cpu->gpr[1] = (uint64_t)ur_gba_read_u32_pure(g, sp + 4ULL);
+        cpu->gpr[2] = (uint64_t)ur_gba_read_u32_pure(g, sp + 8ULL);
+        cpu->gpr[3] = (uint64_t)ur_gba_read_u32_pure(g, sp + 12ULL);
+        cpu->gpr[12] = (uint64_t)ur_gba_read_u32_pure(g, sp + 16ULL);
+        uint64_t orig_pc = (uint64_t)ur_gba_read_u32_pure(g, sp + 20ULL);
+        cpu->gpr[13] = (sp + 24ULL) & 0xFFFFFFFFULL;
+        uint32_t spsr = cpu->spsr_irq;
+        ur_cpu_write_psr(cpu, false, 0x19u, spsr);
+        cpu->pc = orig_pc;
+        return;
+    }
+    if (!cpu->halted && g->vblank_irq_pending) {
+        g->vblank_irq_pending = false;
+        if ((g->io[0x208] & 1u) != 0u && (g->io[0x200] & 1u) != 0u && !cpu->cpsr_irq_disable) {
+            uint32_t handler = ur_gba_read_u32_pure(g, 0x03007FFCu);
+            if (handler != 0u) {
+                uint32_t saved_cpsr = ur_cpu_read_cpsr(cpu);
+                uint64_t orig_pc = cpu->pc;
+                ur_cpu_switch_mode(cpu, 0x12u);
+                cpu->spsr_irq = saved_cpsr;
+                cpu->cpsr_irq_disable = true;
+                cpu->thumb = false;
+                uint64_t sp = (cpu->gpr[13] - 24ULL) & 0xFFFFFFFFULL;
+                cpu->gpr[13] = sp;
+                ur_gba_write(g, 0, sp, UR_W32, cpu->gpr[0]);
+                ur_gba_write(g, 0, sp + 4ULL, UR_W32, cpu->gpr[1]);
+                ur_gba_write(g, 0, sp + 8ULL, UR_W32, cpu->gpr[2]);
+                ur_gba_write(g, 0, sp + 12ULL, UR_W32, cpu->gpr[3]);
+                ur_gba_write(g, 0, sp + 16ULL, UR_W32, cpu->gpr[12]);
+                ur_gba_write(g, 0, sp + 20ULL, UR_W32, orig_pc);
+                cpu->gpr[14] = UR_GBA_BIOS_IRQ_RET;
+                cpu->pc = (uint64_t)(handler & ~3u);
+            }
+        }
+    }
+}
+
+static inline void ur_gba_set_px(UrFramebuffer *fb, uint32_t x, uint32_t y, uint16_t c) {
+    uint8_t r5 = (uint8_t)(c & 0x1Fu);
+    uint8_t g5 = (uint8_t)((c >> 5) & 0x1Fu);
+    uint8_t b5 = (uint8_t)((c >> 10) & 0x1Fu);
+    size_t out = ((size_t)(y * 240u + x)) * 3u;
+    fb->rgb[out]      = (uint8_t)((r5 << 3) | (r5 >> 2));
+    fb->rgb[out + 1u] = (uint8_t)((g5 << 3) | (g5 >> 2));
+    fb->rgb[out + 2u] = (uint8_t)((b5 << 3) | (b5 >> 2));
+}
+
+static inline void ur_gba_render_objs(const UrGba *g, UrFramebuffer *fb, uint16_t dispcnt, uint16_t target_prio) {
+    bool map_1d = (dispcnt & 0x0040u) != 0u;
+    size_t obj_char_base = 0x10000u;
+    for (int i = 127; i >= 0; i--) {
+        size_t base = (size_t)i * 8u;
+        uint16_t attr0 = (uint16_t)((uint16_t)g->oam[base] | ((uint16_t)g->oam[base + 1] << 8));
+        uint16_t attr1 = (uint16_t)((uint16_t)g->oam[base + 2] | ((uint16_t)g->oam[base + 3] << 8));
+        uint16_t attr2 = (uint16_t)((uint16_t)g->oam[base + 4] | ((uint16_t)g->oam[base + 5] << 8));
+        if (((attr0 >> 8) & 3u) == 2u) continue;
+        if (((attr2 >> 10) & 3u) != target_prio) continue;
+        uint16_t shape = (attr0 >> 14) & 3u;
+        uint16_t size = (attr1 >> 14) & 3u;
+        uint32_t sw = 8u, sh = 8u;
+        if (shape == 0u) {
+            sw = sh = (8u << size);
+        } else if (shape == 1u) {
+            static const uint32_t W[4] = {16u, 32u, 32u, 64u};
+            static const uint32_t H[4] = {8u, 8u, 16u, 32u};
+            sw = W[size]; sh = H[size];
+        } else if (shape == 2u) {
+            static const uint32_t W[4] = {8u, 8u, 16u, 32u};
+            static const uint32_t H[4] = {16u, 32u, 32u, 64u};
+            sw = W[size]; sh = H[size];
+        } else {
+            continue;
+        }
+        bool is_8bpp = (attr0 & 0x2000u) != 0u;
+        int32_t obj_y = (int32_t)(attr0 & 0xFFu);
+        if (obj_y >= 160) obj_y -= 256;
+        int32_t obj_x = (int32_t)(attr1 & 0x1FFu);
+        if (obj_x >= 240) obj_x -= 512;
+        bool hflip = (attr1 & 0x1000u) != 0u;
+        bool vflip = (attr1 & 0x2000u) != 0u;
+        size_t base_tile = (size_t)(attr2 & 0x03FFu);
+        size_t pal_bank = (size_t)((attr2 >> 12) & 0xFu);
+        size_t tpr = (size_t)(sw / 8u);
+        for (uint32_t py = 0; py < sh; py++) {
+            int32_t dy = obj_y + (int32_t)py;
+            if (dy < 0 || dy >= 160) continue;
+            uint32_t sy_all = vflip ? (sh - 1u - py) : py;
+            size_t ty = (size_t)(sy_all / 8u);
+            size_t sy = (size_t)(sy_all % 8u);
+            for (uint32_t px = 0; px < sw; px++) {
+                int32_t dx = obj_x + (int32_t)px;
+                if (dx < 0 || dx >= 240) continue;
+                uint32_t sx_all = hflip ? (sw - 1u - px) : px;
+                size_t tx = (size_t)(sx_all / 8u);
+                size_t sx = (size_t)(sx_all % 8u);
+                size_t color_idx = 0u;
+                if (is_8bpp) {
+                    size_t t = map_1d ? (base_tile + (ty * tpr + tx) * 2u) : (base_tile + ty * 32u + tx * 2u);
+                    size_t off = obj_char_base + t * 32u + sy * 8u + sx;
+                    if (off >= sizeof(g->vram)) continue;
+                    size_t ci = (size_t)g->vram[off];
+                    if (ci != 0u) color_idx = 256u + ci;
+                } else {
+                    size_t t = map_1d ? (base_tile + ty * tpr + tx) : (base_tile + ty * 32u + tx);
+                    size_t off = obj_char_base + t * 32u + sy * 4u + (sx / 2u);
+                    if (off >= sizeof(g->vram)) continue;
+                    uint8_t raw = g->vram[off];
+                    size_t nib = (size_t)(((sx & 1u) == 0u) ? (raw & 0xFu) : (raw >> 4));
+                    if (nib != 0u) color_idx = 256u + pal_bank * 16u + nib;
+                }
+                if (color_idx == 0u) continue;
+                uint16_t c = (uint16_t)((uint16_t)g->pal[color_idx * 2u] | ((uint16_t)g->pal[color_idx * 2u + 1u] << 8));
+                ur_gba_set_px(fb, (uint32_t)dx, (uint32_t)dy, c);
+            }
+        }
+    }
+}
+
+static inline void ur_gba_render_mode0(const UrGba *g, UrFramebuffer *fb, uint16_t dispcnt) {
+    uint16_t backdrop = (uint16_t)((uint16_t)g->pal[0] | ((uint16_t)g->pal[1] << 8));
+    for (uint32_t y = 0; y < 160u; y++) {
+        for (uint32_t x = 0; x < 240u; x++) {
+            ur_gba_set_px(fb, x, y, backdrop);
+        }
+    }
+    for (int prio = 3; prio >= 0; prio--) {
+        for (int bg = 3; bg >= 0; bg--) {
+            if ((dispcnt & (uint16_t)(1u << (8 + bg))) == 0u) continue;
+            size_t bgcnt_off = 0x08u + (size_t)bg * 2u;
+            uint16_t bgcnt = (uint16_t)((uint16_t)g->io[bgcnt_off] | ((uint16_t)g->io[bgcnt_off + 1u] << 8));
+            if ((int)(bgcnt & 3u) != prio) continue;
+            size_t char_base = (size_t)((bgcnt >> 2) & 3u) * 0x4000u;
+            bool is_8bpp = (bgcnt & 0x0080u) != 0u;
+            size_t screen_base = (size_t)((bgcnt >> 8) & 0x1Fu) * 0x0800u;
+            uint16_t screen_size = (bgcnt >> 14) & 3u;
+            uint32_t w_px = (screen_size == 1u || screen_size == 3u) ? 512u : 256u;
+            uint32_t h_px = (screen_size == 2u || screen_size == 3u) ? 512u : 256u;
+            size_t hofs_off = 0x10u + (size_t)bg * 4u;
+            uint32_t hofs = (uint32_t)g->io[hofs_off] | ((uint32_t)g->io[hofs_off + 1u] << 8);
+            uint32_t vofs = (uint32_t)g->io[hofs_off + 2u] | ((uint32_t)g->io[hofs_off + 3u] << 8);
+            for (uint32_t y = 0; y < 160u; y++) {
+                uint32_t wy = (y + vofs) % h_px;
+                uint32_t ty_g = wy / 8u, py = wy % 8u;
+                for (uint32_t x = 0; x < 240u; x++) {
+                    uint32_t wx = (x + hofs) % w_px;
+                    uint32_t tx_g = wx / 8u, px = wx % 8u;
+                    size_t block = 0u;
+                    if (tx_g >= 32u) block += 1u;
+                    if (ty_g >= 32u) block += (w_px == 512u) ? 2u : 1u;
+                    uint32_t tx = tx_g % 32u, ty = ty_g % 32u;
+                    size_t eoff = screen_base + block * 0x800u + (size_t)(ty * 32u + tx) * 2u;
+                    if (eoff + 1u >= sizeof(g->vram)) continue;
+                    uint16_t entry = (uint16_t)((uint16_t)g->vram[eoff] | ((uint16_t)g->vram[eoff + 1u] << 8));
+                    size_t tile_idx = (size_t)(entry & 0x03FFu);
+                    bool hflip = (entry & 0x0400u) != 0u;
+                    bool vflip = (entry & 0x0800u) != 0u;
+                    size_t pal_bank = (size_t)((entry >> 12) & 0xFu);
+                    size_t sx = (size_t)(hflip ? (7u - px) : px);
+                    size_t sy = (size_t)(vflip ? (7u - py) : py);
+                    size_t color_idx = 0u;
+                    if (is_8bpp) {
+                        size_t off = char_base + tile_idx * 64u + sy * 8u + sx;
+                        if (off >= sizeof(g->vram)) continue;
+                        color_idx = (size_t)g->vram[off];
+                    } else {
+                        size_t off = char_base + tile_idx * 32u + sy * 4u + (sx / 2u);
+                        if (off >= sizeof(g->vram)) continue;
+                        uint8_t raw = g->vram[off];
+                        size_t nib = (size_t)(((sx & 1u) == 0u) ? (raw & 0xFu) : (raw >> 4));
+                        if (nib != 0u) color_idx = pal_bank * 16u + nib;
+                    }
+                    if (color_idx == 0u) continue;
+                    uint16_t c = (uint16_t)((uint16_t)g->pal[color_idx * 2u] | ((uint16_t)g->pal[color_idx * 2u + 1u] << 8));
+                    ur_gba_set_px(fb, x, y, c);
+                }
+            }
+        }
+        if ((dispcnt & 0x1000u) != 0u) {
+            ur_gba_render_objs(g, fb, dispcnt, (uint16_t)prio);
+        }
     }
 }
 
@@ -798,24 +1309,24 @@ static inline void ur_gba_render_fb(const UrGba *g, UrFramebuffer *fb) {
     if (!fb->rgb) return;
     uint16_t dispcnt = (uint16_t)((uint16_t)g->io[0] | ((uint16_t)g->io[1] << 8));
     uint16_t mode = dispcnt & 7u;
-    for (uint32_t y = 0; y < 160u; y++) {
-        for (uint32_t x = 0; x < 240u; x++) {
-            uint16_t c;
-            if (mode == 4u) {
-                size_t page_off = ((dispcnt & 0x10u) != 0u) ? 0xA000u : 0u;
+    if (mode == 0u) {
+        ur_gba_render_mode0(g, fb, dispcnt);
+    } else if (mode == 4u) {
+        size_t page_off = ((dispcnt & 0x10u) != 0u) ? 0xA000u : 0u;
+        for (uint32_t y = 0; y < 160u; y++) {
+            for (uint32_t x = 0; x < 240u; x++) {
                 size_t idx = (size_t)g->vram[page_off + y * 240u + x];
-                c = (uint16_t)((uint16_t)g->pal[idx * 2u] | ((uint16_t)g->pal[idx * 2u + 1u] << 8));
-            } else {
-                size_t off = ((size_t)(y * 240u + x)) * 2u;
-                c = (uint16_t)((uint16_t)g->vram[off] | ((uint16_t)g->vram[off + 1u] << 8));
+                uint16_t c = (uint16_t)((uint16_t)g->pal[idx * 2u] | ((uint16_t)g->pal[idx * 2u + 1u] << 8));
+                ur_gba_set_px(fb, x, y, c);
             }
-            uint8_t r5 = (uint8_t)(c & 0x1Fu);
-            uint8_t g5 = (uint8_t)((c >> 5) & 0x1Fu);
-            uint8_t b5 = (uint8_t)((c >> 10) & 0x1Fu);
-            size_t out = ((size_t)(y * 240u + x)) * 3u;
-            fb->rgb[out]      = (uint8_t)((r5 << 3) | (r5 >> 2));
-            fb->rgb[out + 1u] = (uint8_t)((g5 << 3) | (g5 >> 2));
-            fb->rgb[out + 2u] = (uint8_t)((b5 << 3) | (b5 >> 2));
+        }
+    } else {
+        for (uint32_t y = 0; y < 160u; y++) {
+            for (uint32_t x = 0; x < 240u; x++) {
+                size_t off = ((size_t)(y * 240u + x)) * 2u;
+                uint16_t c = (uint16_t)((uint16_t)g->vram[off] | ((uint16_t)g->vram[off + 1u] << 8));
+                ur_gba_set_px(fb, x, y, c);
+            }
         }
     }
     ur_fb_compute_metrics(fb);

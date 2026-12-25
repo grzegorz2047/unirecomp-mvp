@@ -205,6 +205,13 @@ def main():
         trap_rom = make_gba_rom(trap_code, "UNIRTRAP", "UR02", "UR")
         (OUT / "demo_trap.gba").write_bytes(trap_rom)
 
+        # 2b. GBA ARMv4T crt0 + Thumb + Mode 0 + OBJ + LZ77 + IRQ demo
+        crt0_o = tmp / "demo_crt0_thumb.o"
+        run(["clang", "--target=armv4t-none-eabi", "-c", str(SRC / "demo_crt0_thumb.s"), "-o", str(crt0_o)])
+        crt0_code = extract_elf32_text(crt0_o)
+        crt0_rom = make_gba_rom(crt0_code, "UNIRCRT0", "UR03", "UR")
+        (OUT / "demo_crt0_thumb.gba").write_bytes(crt0_rom)
+
         # 3. Unencrypted homebrew PKG with param.sfo + Orbis-ABI x86-64 eboot.bin
         eboot_o = tmp / "demo_orbis_eboot.o"
         eboot_elf = tmp / "eboot.bin"

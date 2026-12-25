@@ -180,8 +180,11 @@ impl Cond {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AluOp {
     Add,
+    Adc,
     Sub,
+    Sbc,
     Rsb,
+    Rsc,
     Mul,
     And,
     Orr,
@@ -193,6 +196,7 @@ pub enum AluOp {
     Ror,
     Cmp,
     Tst,
+    Teq,
     Not,
 }
 
@@ -200,8 +204,11 @@ impl AluOp {
     pub fn as_str(&self) -> &'static str {
         match self {
             AluOp::Add => "add",
+            AluOp::Adc => "adc",
             AluOp::Sub => "sub",
+            AluOp::Sbc => "sbc",
             AluOp::Rsb => "rsb",
+            AluOp::Rsc => "rsc",
             AluOp::Mul => "mul",
             AluOp::And => "and",
             AluOp::Orr => "orr",
@@ -213,6 +220,7 @@ impl AluOp {
             AluOp::Ror => "ror",
             AluOp::Cmp => "cmp",
             AluOp::Tst => "tst",
+            AluOp::Teq => "teq",
             AluOp::Not => "not",
         }
     }
@@ -286,6 +294,15 @@ pub enum IrOp {
         id_source: SyscallSource,
         ret_addr: u64,
     },
+    ReadPsr {
+        dst: RegId,
+        spsr: bool,
+    },
+    WritePsr {
+        spsr: bool,
+        field_mask: u8,
+        src: Operand,
+    },
     Halt {
         reason: String,
     },
@@ -356,6 +373,16 @@ impl IrOp {
                 SyscallSource::Imm(id) => format!("syscall 0x{id:x} (ret=0x{ret_addr:x})"),
                 SyscallSource::Reg(id) => format!("syscall {} (ret=0x{ret_addr:x})", r(*id)),
             },
+            IrOp::ReadPsr { dst, spsr } => {
+                format!("mrs {}, {}", r(*dst), if *spsr { "spsr" } else { "cpsr" })
+            }
+            IrOp::WritePsr { spsr, field_mask, src } => {
+                format!(
+                    "msr {}_0x{field_mask:x}, {}",
+                    if *spsr { "spsr" } else { "cpsr" },
+                    o(*src)
+                )
+            }
             IrOp::Halt { reason } => format!("halt \"{reason}\""),
             IrOp::Unimplemented { addr, bytes, reason } => {
                 let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");

@@ -38,6 +38,8 @@ pub struct RecompileOptions {
     pub abi_override: Option<String>,
     pub embed_limit_bytes: usize,
     pub trace_guided: bool,
+    pub trace_max_steps: Option<u64>,
+    pub trace_max_frames: Option<u32>,
 }
 
 impl Default for RecompileOptions {
@@ -51,6 +53,8 @@ impl Default for RecompileOptions {
             abi_override: None,
             embed_limit_bytes: DEFAULT_EMBED_LIMIT,
             trace_guided: false,
+            trace_max_steps: None,
+            trace_max_frames: None,
         }
     }
 }
@@ -270,7 +274,7 @@ fn generate_c_source(
     let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "    if (!cpu->halted && steps >= max_steps) {{");
-    let _ = writeln!(out, "        cpu->halt_reason = \"reached max_steps\";");
+    let _ = writeln!(out, "        ur_set_halt_reason_u64(cpu, \"reached max_steps (%llu)\", max_steps);");
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "    return steps;");
     let _ = writeln!(out, "}}\n");
@@ -295,11 +299,13 @@ fn generate_c_source(
         let _ = writeln!(out, "    uint64_t steps = ur_run_aot(&gba, &cpu, args.max_steps, args.max_frames, args.strict);");
         let _ = writeln!(out, "    UrFramebuffer fb;");
         let _ = writeln!(out, "    ur_gba_render_fb(&gba, &fb);");
+        let _ = writeln!(out, "    char ram_sha[65];");
+        let _ = writeln!(out, "    ur_gba_ram_sha256(&gba, ram_sha);");
         let _ = writeln!(out, "    if (args.out_fb) {{ ur_write_bmp(args.out_fb, &fb); }}");
         let _ = writeln!(out, "    if (args.json) {{");
         let _ = writeln!(
             out,
-            "        ur_print_report_json(\"{}\", \"{abi_str}\", steps, gba.frames_presented, &cpu, NULL, 0u, &fb, &gba.traps);",
+            "        ur_print_report_json(\"{}\", \"{abi_str}\", steps, gba.frames_presented, &cpu, ram_sha, NULL, 0u, &fb, &gba.traps);",
             program.arch.as_str()
         );
         let _ = writeln!(out, "    }} else {{");
@@ -327,12 +333,14 @@ fn generate_c_source(
         let _ = writeln!(out, "    ur_cpu_init(&cpu, UR_ARCH_X86_64, 0x{:x}ULL);", program.entry_addr);
         let _ = writeln!(out, "    cpu.gpr[4] = UR_INITIAL_RSP;");
         let _ = writeln!(out, "    uint64_t steps = ur_run_aot(&posix, &cpu, args.max_steps, args.max_frames, args.strict);");
+        let _ = writeln!(out, "    char ram_sha[65];");
+        let _ = writeln!(out, "    ur_posix_ram_sha256(&posix, ram_sha);");
         let _ = writeln!(out, "    if (args.out_fb && posix.has_fb) {{ ur_write_bmp(args.out_fb, &posix.fb); }}");
         let _ = writeln!(out, "    uint32_t frames = posix.has_fb ? 1u : 0u;");
         let _ = writeln!(out, "    if (args.json) {{");
         let _ = writeln!(
             out,
-            "        ur_print_report_json(\"{}\", \"{abi_str}\", steps, frames, &cpu, posix.stdout_buf, posix.stdout_len, posix.has_fb ? &posix.fb : NULL, &posix.traps);",
+            "        ur_print_report_json(\"{}\", \"{abi_str}\", steps, frames, &cpu, ram_sha, posix.stdout_buf, posix.stdout_len, posix.has_fb ? &posix.fb : NULL, &posix.traps);",
             program.arch.as_str()
         );
         let _ = writeln!(out, "    }} else {{");

@@ -106,10 +106,22 @@ pub struct DifferentialResult {
     pub passed: bool,
     pub interp_ms: u128,
     pub aot_ms: u128,
+    pub steps_match: bool,
     pub exit_code_match: bool,
+    pub halt_reason_match: bool,
     pub stdout_match: bool,
+    pub final_regs_match: bool,
+    pub ram_sha_match: bool,
     pub fb_sha_match: bool,
     pub traps_match: bool,
+    pub trace_steps: Option<u64>,
+    pub verify_steps: u64,
+    pub interp_steps: u64,
+    pub aot_steps: Option<u64>,
+    pub interp_halt_reason: String,
+    pub aot_halt_reason: Option<String>,
+    pub interp_ram_sha: String,
+    pub aot_ram_sha: Option<String>,
     pub interp_fb_sha: Option<String>,
     pub aot_fb_sha: Option<String>,
     pub static_cfg_incomplete: bool,
@@ -122,11 +134,39 @@ impl DifferentialResult {
             ("passed", JsonValue::Bool(self.passed)),
             ("interp_ms", JsonValue::Number(self.interp_ms as f64)),
             ("aot_ms", JsonValue::Number(self.aot_ms as f64)),
+            ("steps_match", JsonValue::Bool(self.steps_match)),
             ("exit_code_match", JsonValue::Bool(self.exit_code_match)),
+            ("halt_reason_match", JsonValue::Bool(self.halt_reason_match)),
             ("stdout_match", JsonValue::Bool(self.stdout_match)),
+            ("final_regs_match", JsonValue::Bool(self.final_regs_match)),
+            ("ram_sha_match", JsonValue::Bool(self.ram_sha_match)),
             ("fb_sha_match", JsonValue::Bool(self.fb_sha_match)),
             ("traps_match", JsonValue::Bool(self.traps_match)),
             ("static_cfg_incomplete", JsonValue::Bool(self.static_cfg_incomplete)),
+            (
+                "trace_steps",
+                self.trace_steps
+                    .map(|n| JsonValue::Number(n as f64))
+                    .unwrap_or(JsonValue::Null),
+            ),
+            ("verify_steps", JsonValue::Number(self.verify_steps as f64)),
+            ("interp_steps", JsonValue::Number(self.interp_steps as f64)),
+            (
+                "aot_steps",
+                self.aot_steps
+                    .map(|n| JsonValue::Number(n as f64))
+                    .unwrap_or(JsonValue::Null),
+            ),
+            ("interp_halt_reason", JsonValue::String(self.interp_halt_reason.clone())),
+            (
+                "aot_halt_reason",
+                self.aot_halt_reason.clone().map(JsonValue::String).unwrap_or(JsonValue::Null),
+            ),
+            ("interp_ram_sha", JsonValue::String(self.interp_ram_sha.clone())),
+            (
+                "aot_ram_sha",
+                self.aot_ram_sha.clone().map(JsonValue::String).unwrap_or(JsonValue::Null),
+            ),
             (
                 "interp_fb_sha",
                 self.interp_fb_sha.clone().map(JsonValue::String).unwrap_or(JsonValue::Null),
@@ -175,10 +215,16 @@ pub fn recompile_target(
 ) -> Result<RecompileResult, String> {
     let static_prog = lift_target_cfg(target, opts.max_insns)?;
     let program = if opts.trace_guided {
-        let trace_cfg = RunConfig {
+        let mut trace_cfg = RunConfig {
             abi_override: opts.abi_override.clone(),
             ..RunConfig::default()
         };
+        if let Some(s) = opts.trace_max_steps {
+            trace_cfg.max_steps = s;
+        }
+        if let Some(f) = opts.trace_max_frames {
+            trace_cfg.max_frames = f;
+        }
         let (_, _, trace_prog) = run_target_with_trace(target, &trace_cfg)?;
         merge_ir_programs(static_prog, trace_prog, opts.max_insns.max(25_000))
     } else {
@@ -649,16 +695,75 @@ pub fn verify_aot_against_interpreter(
 
     let mut mismatches = Vec::new();
 
+    let aot_steps = aot_json
+        .get("steps_executed")
+        .and_then(|v| v.as_f64())
+        .map(|n| n as u64);
+    let steps_match = aot_steps == Some(interp.steps_executed);
+    if !steps_match {
+        mismatches.push(format!(
+            "steps_executed mismatch: interp={} aot={:?}",
+            interp.steps_executed, aot_steps
+        ));
+    }
+
     let aot_exit = aot_json.get("exit_code").and_then(|v| v.as_f64()).map(|n| n as i64);
     let exit_code_match = interp.exit_code == aot_exit;
     if !exit_code_match {
         mismatches.push(format!("exit_code mismatch: interp={:?} aot={:?}", interp.exit_code, aot_exit));
     }
 
+    let aot_halt_reason = aot_json
+        .get("halt_reason")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let halt_reason_match = aot_halt_reason.as_deref() == Some(interp.halt_reason.as_str());
+    if !halt_reason_match {
+        mismatches.push(format!(
+            "halt_reason mismatch: interp={:?} aot={:?}",
+            interp.halt_reason, aot_halt_reason
+        ));
+    }
+
     let aot_stdout = aot_json.get("stdout").and_then(|v| v.as_str()).unwrap_or("");
     let stdout_match = interp.stdout == aot_stdout;
     if !stdout_match {
         mismatches.push(format!("stdout mismatch: interp={:?} aot={:?}", interp.stdout, aot_stdout));
+    }
+
+    let mut final_regs_match = true;
+    match aot_json.get("final_regs").filter(|v| v.as_object().is_some()) {
+        Some(aot_regs) => {
+            for (name, iv) in &interp.final_regs {
+                match aot_regs.get(name).and_then(|v| v.as_str()) {
+                    Some(av) if av == iv => {}
+                    Some(av) => {
+                        final_regs_match = false;
+                        mismatches.push(format!("reg mismatch ({name}): interp={iv} aot={av}"));
+                    }
+                    None => {
+                        final_regs_match = false;
+                        mismatches.push(format!("reg missing in AOT ({name}): interp={iv}"));
+                    }
+                }
+            }
+        }
+        None => {
+            final_regs_match = false;
+            mismatches.push("final_regs object missing in AOT JSON".to_string());
+        }
+    }
+
+    let aot_ram_sha = aot_json
+        .get("ram_sha256")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let ram_sha_match = aot_ram_sha.as_deref() == Some(interp.ram_sha256.as_str());
+    if !ram_sha_match {
+        mismatches.push(format!(
+            "ram_sha256 mismatch: interp={} aot={:?}",
+            interp.ram_sha256, aot_ram_sha
+        ));
     }
 
     let interp_fb_sha = interp.framebuffer.as_ref().map(|f| f.sha256.clone());
@@ -698,9 +803,8 @@ pub fn verify_aot_against_interpreter(
         mismatches.push(format!("traps mismatch: interp={interp_traps:?} aot={aot_traps:?}"));
     }
 
-    let static_cfg_incomplete = aot_json
-        .get("halt_reason")
-        .and_then(|v| v.as_str())
+    let static_cfg_incomplete = aot_halt_reason
+        .as_deref()
         .map(|s| s == "no lifted AOT block at target PC")
         .unwrap_or(false);
 
@@ -708,10 +812,22 @@ pub fn verify_aot_against_interpreter(
         passed: mismatches.is_empty(),
         interp_ms,
         aot_ms,
+        steps_match,
         exit_code_match,
+        halt_reason_match,
         stdout_match,
+        final_regs_match,
+        ram_sha_match,
         fb_sha_match,
         traps_match,
+        trace_steps: None,
+        verify_steps: cfg.max_steps,
+        interp_steps: interp.steps_executed,
+        aot_steps,
+        interp_halt_reason: interp.halt_reason,
+        aot_halt_reason,
+        interp_ram_sha: interp.ram_sha256,
+        aot_ram_sha,
         interp_fb_sha,
         aot_fb_sha,
         static_cfg_incomplete,

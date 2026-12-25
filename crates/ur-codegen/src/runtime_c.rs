@@ -100,7 +100,13 @@ typedef struct {
     bool has_exit_code;
     int64_t exit_code;
     const char *halt_reason;
+    char halt_reason_buf[128];
 } UrCpu;
+
+static inline void ur_set_halt_reason_u64(UrCpu *cpu, const char *fmt, uint64_t v) {
+    snprintf(cpu->halt_reason_buf, sizeof(cpu->halt_reason_buf), fmt, (unsigned long long)v);
+    cpu->halt_reason = cpu->halt_reason_buf;
+}
 
 static inline uint64_t ur_mask(UrWidth w) {
     switch (w) {
@@ -412,7 +418,23 @@ static inline uint32_t ur_rotr32(uint32_t x, uint32_t n) {
     return (x >> n) | (x << (32u - n));
 }
 
-static inline void ur_sha256_hex(const uint8_t *data, size_t len, char out_hex[65]) {
+typedef struct {
+    uint32_t h[8];
+    uint8_t buf[64];
+    size_t buf_len;
+    uint64_t total_bytes;
+} UrSha256;
+
+static inline void ur_sha256_init(UrSha256 *ctx) {
+    ctx->h[0] = 0x6a09e667u; ctx->h[1] = 0xbb67ae85u;
+    ctx->h[2] = 0x3c6ef372u; ctx->h[3] = 0xa54ff53au;
+    ctx->h[4] = 0x510e527fu; ctx->h[5] = 0x9b05688cu;
+    ctx->h[6] = 0x1f83d9abu; ctx->h[7] = 0x5be0cd19u;
+    ctx->buf_len = 0u;
+    ctx->total_bytes = 0ULL;
+}
+
+static inline void ur_sha256_compress(uint32_t h[8], const uint8_t block[64]) {
     static const uint32_t K[64] = {
         0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
         0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
@@ -423,64 +445,92 @@ static inline void ur_sha256_hex(const uint8_t *data, size_t len, char out_hex[6
         0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
         0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
     };
-    uint32_t h[8] = {
-        0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
-        0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u
-    };
-    size_t padded = len + 1u;
-    while ((padded % 64u) != 56u) {
-        padded++;
-    }
-    padded += 8u;
-    uint8_t *msg = (uint8_t *)calloc(padded, 1u);
-    if (!msg) {
-        out_hex[0] = '\0';
-        return;
-    }
-    if (len > 0) {
-        memcpy(msg, data, len);
-    }
-    msg[len] = 0x80u;
-    uint64_t bit_len = (uint64_t)len * 8ULL;
-    for (int i = 0; i < 8; i++) {
-        msg[padded - 1u - (size_t)i] = (uint8_t)((bit_len >> (i * 8)) & 0xFFu);
-    }
     uint32_t w[64];
-    for (size_t off = 0; off < padded; off += 64u) {
-        for (int i = 0; i < 16; i++) {
-            const uint8_t *p = msg + off + (size_t)i * 4u;
-            w[i] = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
-        }
-        for (int i = 16; i < 64; i++) {
-            uint32_t s0 = ur_rotr32(w[i - 15], 7) ^ ur_rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
-            uint32_t s1 = ur_rotr32(w[i - 2], 17) ^ ur_rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-        }
-        uint32_t a = h[0], b = h[1], c = h[2], d = h[3];
-        uint32_t e = h[4], f = h[5], g = h[6], hh = h[7];
-        for (int i = 0; i < 64; i++) {
-            uint32_t s1 = ur_rotr32(e, 6) ^ ur_rotr32(e, 11) ^ ur_rotr32(e, 25);
-            uint32_t ch = (e & f) ^ ((~e) & g);
-            uint32_t t1 = hh + s1 + ch + K[i] + w[i];
-            uint32_t s0 = ur_rotr32(a, 2) ^ ur_rotr32(a, 13) ^ ur_rotr32(a, 22);
-            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-            uint32_t t2 = s0 + maj;
-            hh = g; g = f; f = e; e = d + t1;
-            d = c; c = b; b = a; a = t1 + t2;
-        }
-        h[0] += a; h[1] += b; h[2] += c; h[3] += d;
-        h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    for (int i = 0; i < 16; i++) {
+        const uint8_t *p = block + (size_t)i * 4u;
+        w[i] = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
     }
-    free(msg);
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = ur_rotr32(w[i - 15], 7) ^ ur_rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        uint32_t s1 = ur_rotr32(w[i - 2], 17) ^ ur_rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = h[0], b = h[1], c = h[2], d = h[3];
+    uint32_t e = h[4], f = h[5], g = h[6], hh = h[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t s1 = ur_rotr32(e, 6) ^ ur_rotr32(e, 11) ^ ur_rotr32(e, 25);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t t1 = hh + s1 + ch + K[i] + w[i];
+        uint32_t s0 = ur_rotr32(a, 2) ^ ur_rotr32(a, 13) ^ ur_rotr32(a, 22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = s0 + maj;
+        hh = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+    h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+}
+
+static inline void ur_sha256_update(UrSha256 *ctx, const uint8_t *data, size_t len) {
+    ctx->total_bytes += (uint64_t)len;
+    size_t off = 0u;
+    if (ctx->buf_len > 0u) {
+        size_t need = 64u - ctx->buf_len;
+        size_t take = (len < need) ? len : need;
+        memcpy(ctx->buf + ctx->buf_len, data, take);
+        ctx->buf_len += take;
+        off += take;
+        if (ctx->buf_len == 64u) {
+            ur_sha256_compress(ctx->h, ctx->buf);
+            ctx->buf_len = 0u;
+        }
+    }
+    while (off + 64u <= len) {
+        ur_sha256_compress(ctx->h, data + off);
+        off += 64u;
+    }
+    if (off < len) {
+        size_t rem = len - off;
+        memcpy(ctx->buf, data + off, rem);
+        ctx->buf_len = rem;
+    }
+}
+
+static inline void ur_sha256_finish_hex(UrSha256 *ctx, char out_hex[65]) {
+    uint64_t bit_len = ctx->total_bytes * 8ULL;
+    ctx->buf[ctx->buf_len++] = 0x80u;
+    if (ctx->buf_len > 56u) {
+        if (ctx->buf_len < 64u) {
+            memset(ctx->buf + ctx->buf_len, 0, 64u - ctx->buf_len);
+        }
+        ur_sha256_compress(ctx->h, ctx->buf);
+        ctx->buf_len = 0u;
+    }
+    if (ctx->buf_len < 56u) {
+        memset(ctx->buf + ctx->buf_len, 0, 56u - ctx->buf_len);
+    }
+    for (int i = 0; i < 8; i++) {
+        ctx->buf[63 - i] = (uint8_t)((bit_len >> (i * 8)) & 0xFFu);
+    }
+    ur_sha256_compress(ctx->h, ctx->buf);
     static const char HEX[] = "0123456789abcdef";
     for (int i = 0; i < 8; i++) {
         for (int j = 0; j < 4; j++) {
-            uint8_t byte = (uint8_t)((h[i] >> (24 - j * 8)) & 0xFFu);
+            uint8_t byte = (uint8_t)((ctx->h[i] >> (24 - j * 8)) & 0xFFu);
             out_hex[(i * 4 + j) * 2] = HEX[byte >> 4];
             out_hex[(i * 4 + j) * 2 + 1] = HEX[byte & 0xFu];
         }
     }
     out_hex[64] = '\0';
+}
+
+static inline void ur_sha256_hex(const uint8_t *data, size_t len, char out_hex[65]) {
+    UrSha256 ctx;
+    ur_sha256_init(&ctx);
+    if (len > 0u) {
+        ur_sha256_update(&ctx, data, len);
+    }
+    ur_sha256_finish_hex(&ctx, out_hex);
 }
 
 /* --- Framebuffer, BMP Writer & Metrics --- */
@@ -723,7 +773,8 @@ static inline const char *ur_linux_syscall_hint(uint64_t id) {
 static inline void ur_record_unimpl_opcode(UrCpu *cpu, UrTrapList *traps, uint64_t addr, const char *reason) {
     ur_traps_push(traps, "unimplemented_opcode", addr, addr, "decode", reason);
     cpu->halted = true;
-    cpu->halt_reason = reason;
+    snprintf(cpu->halt_reason_buf, sizeof(cpu->halt_reason_buf), "unimplemented opcode at 0x%llx: %s", (unsigned long long)addr, reason);
+    cpu->halt_reason = cpu->halt_reason_buf;
 }
 
 /* --- GBA Platform --- */
@@ -846,6 +897,19 @@ static inline void ur_gba_init(UrGba *g, const uint8_t *rom, size_t rom_len) {
     g->io[0x89] = 0x02u;
     g->io[0x130] = 0xFFu;
     g->io[0x131] = 0x03u;
+}
+
+static inline void ur_gba_ram_sha256(const UrGba *g, char out_hex[65]) {
+    UrSha256 ctx;
+    ur_sha256_init(&ctx);
+    ur_sha256_update(&ctx, g->ewram, sizeof(g->ewram));
+    ur_sha256_update(&ctx, g->iwram, sizeof(g->iwram));
+    ur_sha256_update(&ctx, g->io, sizeof(g->io));
+    ur_sha256_update(&ctx, g->pal, sizeof(g->pal));
+    ur_sha256_update(&ctx, g->vram, sizeof(g->vram));
+    ur_sha256_update(&ctx, g->oam, sizeof(g->oam));
+    ur_sha256_update(&ctx, g->flash, sizeof(g->flash));
+    ur_sha256_finish_hex(&ctx, out_hex);
 }
 
 static inline bool ur_gba_io_known(uint64_t off) {
@@ -1443,7 +1507,7 @@ static inline void ur_gba_swi(UrGba *g, uint64_t pc, uint32_t swi_num, UrCpu *cp
                 cpu->halted = true;
                 cpu->has_exit_code = true;
                 cpu->exit_code = 0;
-                cpu->halt_reason = "reached max_frames";
+                ur_set_halt_reason_u64(cpu, "reached max_frames (%llu)", (uint64_t)max_frames);
             }
             break;
         }
@@ -1455,7 +1519,7 @@ static inline void ur_gba_swi(UrGba *g, uint64_t pc, uint32_t swi_num, UrCpu *cp
                 cpu->halted = true;
                 cpu->has_exit_code = true;
                 cpu->exit_code = 0;
-                cpu->halt_reason = "reached max_frames";
+                ur_set_halt_reason_u64(cpu, "reached max_frames (%llu)", (uint64_t)max_frames);
             }
             break;
         case 0x06u:
@@ -1938,6 +2002,64 @@ static inline void ur_posix_write(UrPosix *p, uint64_t addr, UrWidth w, uint64_t
     }
 }
 
+static inline void ur_posix_ram_sha256(const UrPosix *p, char out_hex[65]) {
+    size_t count = 0u;
+    for (size_t b = 0u; b < 1024u; b++) {
+        const UrPage *node = p->buckets[b];
+        while (node) {
+            bool any = false;
+            for (size_t i = 0u; i < 4096u; i++) {
+                if (node->data[i] != 0u) { any = true; break; }
+            }
+            if (any) count++;
+            node = node->next;
+        }
+    }
+    const UrPage **pages = NULL;
+    if (count > 0u) {
+        pages = (const UrPage **)malloc(count * sizeof(const UrPage *));
+    }
+    size_t idx = 0u;
+    if (pages) {
+        for (size_t b = 0u; b < 1024u; b++) {
+            const UrPage *node = p->buckets[b];
+            while (node) {
+                bool any = false;
+                for (size_t i = 0u; i < 4096u; i++) {
+                    if (node->data[i] != 0u) { any = true; break; }
+                }
+                if (any && idx < count) {
+                    pages[idx++] = node;
+                }
+                node = node->next;
+            }
+        }
+        /* Inline insertion sort ascending by page base (avoids unused qsort helper on GBA builds). */
+        for (size_t i = 1u; i < idx; i++) {
+            const UrPage *key = pages[i];
+            size_t j = i;
+            while (j > 0u && pages[j - 1u]->base > key->base) {
+                pages[j] = pages[j - 1u];
+                j--;
+            }
+            pages[j] = key;
+        }
+    }
+    UrSha256 ctx;
+    ur_sha256_init(&ctx);
+    for (size_t i = 0u; i < idx; i++) {
+        uint8_t base_le[8];
+        uint64_t base = pages[i]->base;
+        for (int k = 0; k < 8; k++) {
+            base_le[k] = (uint8_t)((base >> (k * 8)) & 0xFFu);
+        }
+        ur_sha256_update(&ctx, base_le, 8u);
+        ur_sha256_update(&ctx, pages[i]->data, 4096u);
+    }
+    free((void *)pages);
+    ur_sha256_finish_hex(&ctx, out_hex);
+}
+
 static inline void ur_posix_append_stdout(UrPosix *p, const uint8_t *buf, size_t len) {
     if (len == 0u) return;
     if (p->stdout_len + len + 1u > p->stdout_cap) {
@@ -1977,7 +2099,7 @@ static inline void ur_posix_syscall(UrPosix *p, uint64_t pc, uint64_t num, UrCpu
             cpu->halted = true;
             cpu->has_exit_code = true;
             cpu->exit_code = (int64_t)rdi;
-            cpu->halt_reason = "linux sys_exit";
+            ur_set_halt_reason_u64(cpu, "linux sys_exit(%llu)", rdi);
         } else {
             ur_traps_push(&p->traps, "unimplemented_syscall", pc, num, "syscall(linux-sysv)", ur_linux_syscall_hint(num));
         }
@@ -1986,7 +2108,7 @@ static inline void ur_posix_syscall(UrPosix *p, uint64_t pc, uint64_t num, UrCpu
             cpu->halted = true;
             cpu->has_exit_code = true;
             cpu->exit_code = (int64_t)rdi;
-            cpu->halt_reason = "orbis sys_exit";
+            ur_set_halt_reason_u64(cpu, "orbis sys_exit(%llu)", rdi);
         } else if (num == 4ULL) {
             uint64_t cnt = (rdx > 65536ULL) ? 65536ULL : rdx;
             uint8_t *tmp = (uint8_t *)malloc((size_t)(cnt == 0 ? 1 : cnt));
@@ -2095,6 +2217,7 @@ static inline void ur_print_report_json(
     uint64_t steps,
     uint32_t frames,
     const UrCpu *cpu,
+    const char *ram_sha256,
     const uint8_t *stdout_buf,
     size_t stdout_len,
     const UrFramebuffer *fb,
@@ -2107,6 +2230,7 @@ static inline void ur_print_report_json(
     printf("  \"steps_executed\": %llu,\n", (unsigned long long)steps);
     printf("  \"frames_rendered\": %u,\n", frames);
     printf("  \"pc\": \"0x%llx\",\n", (unsigned long long)cpu->pc);
+    printf("  \"ram_sha256\": \"%s\",\n", ram_sha256 ? ram_sha256 : "");
     if (cpu->has_exit_code) {
         printf("  \"exit_code\": %lld,\n", (long long)cpu->exit_code);
     } else {
@@ -2116,6 +2240,31 @@ static inline void ur_print_report_json(
     ur_print_json_escaped(cpu->halt_reason ? cpu->halt_reason : "", cpu->halt_reason ? strlen(cpu->halt_reason) : 0u);
     printf(",\n  \"stdout\": ");
     ur_print_json_escaped(stdout_buf ? (const char *)stdout_buf : "", stdout_len);
+    printf(",\n  \"final_regs\": {\n");
+    if (cpu->arch == UR_ARCH_ARM7TDMI) {
+        for (int i = 0; i < 13; i++) {
+            printf("    \"r%d\": \"0x%llx\",\n", i, (unsigned long long)cpu->gpr[i]);
+        }
+        printf("    \"sp\": \"0x%llx\",\n", (unsigned long long)cpu->gpr[13]);
+        printf("    \"lr\": \"0x%llx\",\n", (unsigned long long)cpu->gpr[14]);
+        printf("    \"pc\": \"0x%llx\",\n", (unsigned long long)cpu->pc);
+    } else {
+        static const char *X86_NAMES[16] = {
+            "rax","rcx","rdx","rbx","rsp","rbp","rsi","rdi",
+            "r8","r9","r10","r11","r12","r13","r14","r15"
+        };
+        for (int i = 0; i < 16; i++) {
+            printf("    \"%s\": \"0x%llx\",\n", X86_NAMES[i], (unsigned long long)cpu->gpr[i]);
+        }
+        printf("    \"rip\": \"0x%llx\",\n", (unsigned long long)cpu->pc);
+    }
+    printf(
+        "    \"flags\": \"Z=%u N=%u C=%u V=%u\"\n  }",
+        cpu->flags.z ? 1u : 0u,
+        cpu->flags.n ? 1u : 0u,
+        cpu->flags.c ? 1u : 0u,
+        cpu->flags.v ? 1u : 0u
+    );
     if (fb && fb->rgb) {
         printf(",\n  \"framebuffer\": {\n");
         printf("    \"width\": %u,\n", fb->width);

@@ -141,6 +141,18 @@ impl GbaPlatform {
         }
     }
 
+    pub fn ram_sha256_hex(&self) -> String {
+        let mut h = ur_core::sha256::Sha256::new();
+        h.update(&self.ewram);
+        h.update(&self.iwram);
+        h.update(&self.io);
+        h.update(&self.pal);
+        h.update(&self.vram);
+        h.update(&self.oam);
+        h.update(&self.flash);
+        h.finalize_hex()
+    }
+
     /// Returns true when IME=1, (IE & IF) != 0, and a BIOS IRQ vector is installed.
     pub fn has_pending_irq(&self) -> bool {
         if (self.io[0x208] & 0x01) == 0 {

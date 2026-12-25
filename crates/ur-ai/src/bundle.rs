@@ -593,6 +593,7 @@ fn evaluate_jit_parity(
     let steps_ok = i_rep.steps_executed == j_rep.steps_executed;
     let exit_ok = i_rep.exit_code == j_rep.exit_code;
     let stdout_ok = i_rep.stdout == j_rep.stdout;
+    let ram_ok = i_rep.ram_sha256 == j_rep.ram_sha256;
     let i_sha = i_rep.framebuffer.as_ref().map(|f| f.sha256.as_str());
     let j_sha = j_rep.framebuffer.as_ref().map(|f| f.sha256.as_str());
     let fb_ok = i_sha == j_sha;
@@ -616,6 +617,12 @@ fn evaluate_jit_parity(
             i_rep.steps_executed, j_rep.steps_executed
         ));
     }
+    if !ram_ok {
+        reg_diffs.push(format!(
+            "ram_sha256: interp={} vs jit={}",
+            i_rep.ram_sha256, j_rep.ram_sha256
+        ));
+    }
     for (name, iv) in &i_rep.final_regs {
         match j_rep.final_regs.iter().find(|(n, _)| n == name) {
             Some((_, jv)) if jv != iv => reg_diffs.push(format!("{name}: interp={iv} vs jit={jv}")),
@@ -632,14 +639,15 @@ fn evaluate_jit_parity(
             .unwrap_or(false)
     });
 
-    let passed = steps_ok && exit_ok && stdout_ok && fb_ok && traps_ok && regs_ok;
+    let passed = steps_ok && exit_ok && stdout_ok && ram_ok && fb_ok && traps_ok && regs_ok;
     let status = if passed { CheckStatus::Pass } else { CheckStatus::Fail };
     let detail = if passed {
         format!(
-            "steps={} exit={} stdout={} fb_sha={} traps={} final_regs={} ({} regs)",
+            "steps={} exit={} stdout={} ram={} fb_sha={} traps={} final_regs={} ({} regs)",
             steps_ok,
             exit_ok,
             stdout_ok,
+            ram_ok,
             fb_ok,
             traps_ok,
             regs_ok,
@@ -647,7 +655,7 @@ fn evaluate_jit_parity(
         )
     } else {
         format!(
-            "MISMATCH steps={steps_ok} exit={exit_ok} stdout={stdout_ok} fb_sha={fb_ok} traps={traps_ok} regs={regs_ok} diffs={reg_diffs:?}"
+            "MISMATCH steps={steps_ok} exit={exit_ok} stdout={stdout_ok} ram={ram_ok} fb_sha={fb_ok} traps={traps_ok} regs={regs_ok} diffs={reg_diffs:?}"
         )
     };
 
@@ -656,6 +664,7 @@ fn evaluate_jit_parity(
         ("steps_match", JsonValue::Bool(steps_ok)),
         ("exit_code_match", JsonValue::Bool(exit_ok)),
         ("stdout_match", JsonValue::Bool(stdout_ok)),
+        ("ram_sha_match", JsonValue::Bool(ram_ok)),
         ("fb_sha_match", JsonValue::Bool(fb_ok)),
         ("traps_match", JsonValue::Bool(traps_ok)),
         ("final_regs_match", JsonValue::Bool(regs_ok)),
@@ -694,19 +703,30 @@ fn evaluate_aot_parity(
         let (status, note) = if diff.passed {
             (CheckStatus::Pass, String::new())
         } else if diff.static_cfg_incomplete {
-            (CheckStatus::Warn, " [static CFG incomplete: indirect target not lifted]".to_string())
+            (
+                CheckStatus::Warn,
+                format!(" [missing AOT block beyond trace; {}]", diff.mismatches.join("; ")),
+            )
         } else {
-            (CheckStatus::Fail, String::new())
+            (CheckStatus::Fail, format!(" [{}]", diff.mismatches.join("; ")))
+        };
+        let trace_info = match diff.trace_steps {
+            Some(ts) => format!("trace={ts}/verify={} ", diff.verify_steps),
+            None => format!("verify={} ", diff.verify_steps),
         };
         return DiagnosticCheck {
             name: "aot_c11_parity".into(),
             status,
             detail: format!(
-                "{back}: interp={} ms vs target={} ms | exit={} stdout={} fb_sha={} traps={}{note}",
+                "{back}: {trace_info}interp={} ms vs target={} ms | steps={} exit={} halt={} stdout={} regs={} ram={} fb_sha={} traps={}{note}",
                 diff.interp_ms,
                 diff.aot_ms,
+                diff.steps_match,
                 diff.exit_code_match,
+                diff.halt_reason_match,
                 diff.stdout_match,
+                diff.final_regs_match,
+                diff.ram_sha_match,
                 diff.fb_sha_match,
                 diff.traps_match
             ),
@@ -870,38 +890,65 @@ fn format_report_markdown(
     // 4. Multi-Backend Parity Matrix
     let _ = writeln!(md, "\n## 4. Multi-Backend Parity Matrix");
     if let Some(r) = input.interp_report {
-        let _ = writeln!(md, "\n| Backend | Steps | Exit | FB SHA-256 | Traps |");
-        let _ = writeln!(md, "| --- | ---: | --- | --- | ---: |");
+        let _ = writeln!(md, "\n| Backend | Steps | Exit | Halt Reason | RAM SHA-256 | FB SHA-256 | Traps |");
+        let _ = writeln!(md, "| --- | ---: | --- | --- | --- | --- | ---: |");
         let _ = writeln!(
             md,
-            "| Interpreter | {} | `{:?}` | `{}` | {} |",
+            "| Interpreter | {} | `{:?}` | `{}` | `{}` | `{}` | {} |",
             r.steps_executed,
             r.exit_code,
+            r.halt_reason,
+            r.ram_sha256,
             r.framebuffer.as_ref().map(|f| f.sha256.as_str()).unwrap_or("—"),
             r.traps.len()
         );
         if let Some(j) = input.jit_report {
             let _ = writeln!(
                 md,
-                "| Native x86-64 JIT | {} | `{:?}` | `{}` | {} |",
+                "| Native x86-64 JIT | {} | `{:?}` | `{}` | `{}` | `{}` | {} |",
                 j.steps_executed,
                 j.exit_code,
+                j.halt_reason,
+                j.ram_sha256,
                 j.framebuffer.as_ref().map(|f| f.sha256.as_str()).unwrap_or("—"),
                 j.traps.len()
             );
         }
         if let (Some(res), Some(diff)) = (input.aot_result, input.aot_diff) {
+            let aot_steps_s = diff
+                .aot_steps
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "—".into());
             let _ = writeln!(
                 md,
-                "| {} | — | match=`{}` | `{}` | match=`{}` |",
+                "| {} | {} | match=`{}` | `{}` | `{}` | `{}` | match=`{}` |",
                 res.backend_used.as_deref().unwrap_or("AOT C11"),
+                aot_steps_s,
                 diff.exit_code_match,
+                diff.aot_halt_reason.as_deref().unwrap_or("—"),
+                diff.aot_ram_sha.as_deref().unwrap_or("—"),
                 diff.aot_fb_sha.as_deref().unwrap_or("—"),
                 diff.traps_match
             );
+            if let Some(ts) = diff.trace_steps {
+                let _ = writeln!(
+                    md,
+                    "\n- **AOT trace/verify window:** traced `{ts}` steps, verified up to `{}` steps (`regs_match={}`, `ram_match={}`, `halt_match={}`).",
+                    diff.verify_steps,
+                    diff.final_regs_match,
+                    diff.ram_sha_match,
+                    diff.halt_reason_match
+                );
+            }
+            if !diff.mismatches.is_empty() {
+                let _ = writeln!(md, "\n**AOT parity mismatches (Interpreter vs AOT):**");
+                for m in &diff.mismatches {
+                    let _ = writeln!(md, "- `{m}`");
+                }
+            }
         }
         if !reg_diffs.is_empty() {
-            let _ = writeln!(md, "\n**Register parity diffs (Interpreter vs JIT):**");
+            let _ = writeln!(md, "\n**Register/RAM parity diffs (Interpreter vs JIT):**");
             for d in reg_diffs {
                 let _ = writeln!(md, "- `{d}`");
             }

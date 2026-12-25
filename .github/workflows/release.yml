@@ -1,0 +1,102 @@
+name: Publish GitHub Release Assets
+
+on:
+  release:
+    types: [ published ]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build and attach assets to (e.g. v0.2.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    name: Build Release (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: linux-x64
+            bin: unirecomp
+            archive_ext: tar.gz
+          - os: windows-latest
+            label: windows-x64
+            bin: unirecomp.exe
+            archive_ext: zip
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run workspace unit & integration tests
+        run: cargo test --workspace
+
+      - name: Build release binary
+        run: cargo build --release --bin unirecomp
+
+      - name: Stage release bundle, run selftest & AOT C11 samples
+        shell: bash
+        env:
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.release.tag_name }}
+          LABEL: ${{ matrix.label }}
+          BIN: ${{ matrix.bin }}
+          EXT: ${{ matrix.archive_ext }}
+        run: |
+          BUNDLE="unirecomp-${TAG}-${LABEL}"
+          mkdir -p "${BUNDLE}/selftest_out" "${BUNDLE}/fixtures" "${BUNDLE}/aot_samples" out
+          cp "target/release/${BIN}" "${BUNDLE}/${BIN}"
+          cp README.md ARCHITECTURE.md "${BUNDLE}/"
+          "./${BUNDLE}/${BIN}" selftest --out-dir "${BUNDLE}/selftest_out" --json > "${BUNDLE}/selftest_report.json"
+          "./${BUNDLE}/${BIN}" extract-fixtures "${BUNDLE}/fixtures"
+          "./${BUNDLE}/${BIN}" recompile "${BUNDLE}/fixtures/demo_mode3.gba" --out-dir "${BUNDLE}/aot_samples/demo_mode3" --build --verify
+          "./${BUNDLE}/${BIN}" recompile "${BUNDLE}/fixtures/demo_homebrew.pkg" --out-dir "${BUNDLE}/aot_samples/demo_homebrew" --build --verify
+          "./${BUNDLE}/${BIN}" recompile "${BUNDLE}/fixtures/demo_trap.gba" --out-dir "${BUNDLE}/aot_samples/demo_trap" --build --verify
+          "./${BUNDLE}/${BIN}" recompile "${BUNDLE}/fixtures/demo_folder" --out-dir "${BUNDLE}/aot_samples/demo_folder" --build --verify
+
+          if [ "${EXT}" = "tar.gz" ]; then
+            tar -czf "out/${BUNDLE}.tar.gz" "${BUNDLE}"
+            (cd out && sha256sum "${BUNDLE}.tar.gz" > "checksum-${LABEL}.txt")
+          else
+            7z a -tzip "out/${BUNDLE}.zip" "${BUNDLE}" >/dev/null || powershell -NoProfile -Command "Compress-Archive -Path '${BUNDLE}' -DestinationPath 'out/${BUNDLE}.zip' -Force"
+            (cd out && sha256sum "${BUNDLE}.zip" > "checksum-${LABEL}.txt")
+          fi
+          cat "out/checksum-${LABEL}.txt"
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.label }}
+          path: out/
+          if-no-files-found: error
+
+  publish-assets:
+    name: Upload Archives & SHA256SUMS.txt to Release
+    needs: build-release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download built release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Combine checksums and upload to GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.release.tag_name }}
+        run: |
+          cd artifacts
+          ls -la
+          cat checksum-*.txt | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload "${TAG}" *.tar.gz *.zip SHA256SUMS.txt --repo "${{ github.repository }}" --clobber

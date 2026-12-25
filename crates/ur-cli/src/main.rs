@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 use ur_ai::{build_review_bundle, request_local_ai_review};
+use ur_codegen::{recompile_target, verify_aot_against_interpreter, RecompileOptions};
 use ur_core::fixtures::{
     extract_all_fixtures, load_demo_folder, load_demo_homebrew_pkg, load_demo_mode3_gba,
     load_demo_trap_gba,
@@ -41,6 +42,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         "inspect" => cmd_inspect(rest),
         "lift" => cmd_lift(rest),
         "run" => cmd_run(rest),
+        "recompile" => cmd_recompile(rest),
         "review" => cmd_review(rest),
         "selftest" => cmd_selftest(rest),
         "extract-fixtures" => cmd_extract_fixtures(rest),
@@ -50,12 +52,13 @@ fn dispatch(args: &[String]) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "unirecomp {VERSION} — Universal multi-format lifting, UniIR runtime & local-AI review MVP
+        "unirecomp {VERSION} — Universal multi-format lifting, UniIR AOT C11 recompiler & local-AI review
 
 USAGE:
   unirecomp inspect <path> [--json]
   unirecomp lift <path> [--max-insns N] [--format text|json]
   unirecomp run <path> [--max-steps N] [--max-frames N] [--out-fb out.bmp] [--report report.json] [--trace N] [--strict] [--abi linux|orbis]
+  unirecomp recompile <path> --out-dir <DIR> [--build] [--verify] [--cc <COMPILER>] [--max-insns N] [--max-steps N] [--max-frames N] [--abi linux|orbis] [--json]
   unirecomp review <path> [--out-bundle bundle.json] [--out-prompt prompt.md] [--endpoint URL --model MODEL [--api-key KEY] [--out-review review.md]]
   unirecomp selftest [--out-dir DIR] [--json]
   unirecomp extract-fixtures <DIR>
@@ -210,6 +213,104 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                 t.access,
                 t.symbol_hint
             );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_recompile(args: &[String]) -> Result<(), String> {
+    let path = args.first().ok_or("recompile requires <path>")?;
+    let out_dir = parse_flag_value(args, "--out-dir")
+        .map(PathBuf::from)
+        .ok_or("recompile requires --out-dir <DIR>")?;
+    let verify = args.iter().any(|a| a == "--verify");
+    let build = verify || args.iter().any(|a| a == "--build");
+    let as_json = args.iter().any(|a| a == "--json");
+
+    let max_insns = parse_flag_value(args, "--max-insns")
+        .map(|s| s.parse::<usize>().map_err(|e| format!("invalid --max-insns: {e}")))
+        .transpose()?
+        .unwrap_or(2000);
+    let cc = parse_flag_value(args, "--cc").map(|s| s.to_string());
+    let abi_override = parse_flag_value(args, "--abi").map(|s| s.to_string());
+
+    let mut run_cfg = RunConfig::default();
+    if let Some(v) = parse_flag_value(args, "--max-steps") {
+        run_cfg.max_steps = v.parse().map_err(|e| format!("invalid --max-steps: {e}"))?;
+    }
+    if let Some(v) = parse_flag_value(args, "--max-frames") {
+        run_cfg.max_frames = v.parse().map_err(|e| format!("invalid --max-frames: {e}"))?;
+    }
+    run_cfg.abi_override = abi_override.clone();
+
+    let target = load_target(Path::new(path)).map_err(|e| e.to_string())?;
+    let opts = RecompileOptions {
+        out_dir,
+        max_insns,
+        build,
+        cc,
+        abi_override,
+        ..RecompileOptions::default()
+    };
+    let result = recompile_target(&target, &opts)?;
+
+    let diff = if verify {
+        let bin = result
+            .binary_path
+            .as_deref()
+            .ok_or("verification requested but no AOT binary was produced")?;
+        Some(verify_aot_against_interpreter(&target, bin, &run_cfg)?)
+    } else {
+        None
+    };
+
+    if as_json {
+        let payload = JsonValue::obj(vec![
+            ("recompile", result.to_json()),
+            (
+                "differential_verify",
+                diff.as_ref().map(|d| d.to_json()).unwrap_or(JsonValue::Null),
+            ),
+        ]);
+        println!("{}", payload.to_json_pretty());
+    } else {
+        println!(
+            "AOT C11 emitted: {} ({} blocks, {} insns, {} unimpl)",
+            result.c_source_path.display(),
+            result.blocks_emitted,
+            result.insns_emitted,
+            result.unimplemented_emitted
+        );
+        println!("Runtime header:  {}", result.header_path.display());
+        println!("Manifest:        {}", result.manifest_path.display());
+        if let (Some(bin), Some(cc_name), Some(ms)) =
+            (&result.binary_path, &result.compiler_used, result.compile_ms)
+        {
+            println!("Native binary:   {} (built with {cc_name} in {ms} ms)", bin.display());
+        }
+        if let Some(d) = &diff {
+            println!(
+                "Differential verify: [{}] interp={} ms vs aot={} ms | exit={} stdout={} fb_sha={} traps={}",
+                if d.passed { "PASS" } else { "FAIL" },
+                d.interp_ms,
+                d.aot_ms,
+                d.exit_code_match,
+                d.stdout_match,
+                d.fb_sha_match,
+                d.traps_match
+            );
+            if let Some(sha) = &d.aot_fb_sha {
+                println!("  FB SHA-256:    {sha}");
+            }
+            for m in &d.mismatches {
+                println!("  MISMATCH:      {m}");
+            }
+        }
+    }
+
+    if let Some(d) = diff {
+        if !d.passed {
+            return Err("AOT vs interpreter differential verification failed".into());
         }
     }
     Ok(())

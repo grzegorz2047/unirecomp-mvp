@@ -1,8 +1,8 @@
-# UniRecomp MVP (`unirecomp`)
+# UniRecomp (`unirecomp`)
 
-Universal multi-format binary lifting, shared **UniIR** deterministic runtime, and **local-AI shim review / synthesis** MVP written in 100% pure Rust (`std`, zero external crates).
+Universal multi-format binary lifting, shared **UniIR** deterministic runtime, **AOT C11 native recompiler** (N64Recomp-style), and **local-AI shim review / synthesis** written in 100% pure Rust (`std`, zero external crates).
 
-This MVP proves the neuro-symbolic architecture on **two fundamentally different target styles** using one unified runtime:
+UniRecomp proves a neuro-symbolic architecture on **two fundamentally different target styles** using one unified runtime and one code generator:
 1. **Hardware / LLE+MMIO:** Clean-room `.gba` ROMs (ARM7TDMI 32-bit ARM + core Thumb lifting, DMA3, BIOS SWI HLE, Mode 3/4 framebuffer rendering, MMIO trap capture).
 2. **Container + OS/ABI HLE:** Unencrypted PlayStation-style `.pkg` containers (`\x7fCNT` + `param.sfo` + `eboot.bin` ELF64 in FreeBSD/Orbis ABI) and folder bundles (`manifest.json` + Linux SysV ELF64).
 
@@ -10,7 +10,7 @@ Encrypted retail `.pkg` files are intentionally rejected with `EncryptedUnsuppor
 
 ## Quickstart (PC Binary)
 
-Download the prebuilt binary from **GitHub Actions Artifacts** (`unirecomp-linux-x64` or `unirecomp-windows-x64`), or build from source:
+Download the prebuilt release archive from **GitHub Releases** (`unirecomp-v0.2.0-windows-x64.zip` or `unirecomp-v0.2.0-linux-x64.tar.gz`), or build from source:
 
 ```bash
 cargo build --release --bin unirecomp
@@ -31,7 +31,21 @@ Verifies all 4 embedded clean-room fixtures:
 ./unirecomp extract-fixtures ./fixtures_local
 ```
 
-### 3. Inspect, lift to UniIR, and execute targets
+### 3. Recompile any supported target to portable ISO C11 & native PC binary (`v0.2.0`)
+```bash
+# Emit portable recomp.c + ur_aot_rt.h + recomp_manifest.json, compile natively,
+# and differentially verify bit-for-bit against the UniIR interpreter!
+./unirecomp recompile ./fixtures_local/demo_mode3.gba --out-dir ./aot_mode3 --build --verify
+./unirecomp recompile ./fixtures_local/demo_homebrew.pkg --out-dir ./aot_pkg --build --verify
+./unirecomp recompile ./fixtures_local/demo_trap.gba --out-dir ./aot_trap --build --verify
+./unirecomp recompile ./fixtures_local/demo_folder --out-dir ./aot_folder --build --verify
+
+# Run the generated native executable directly:
+./aot_mode3/demo_mode3_aot --out-fb mode3_native.bmp --json
+```
+Supported host C11 compilers (auto-detected): `clang`, `gcc`, `cc`, and Windows MSVC `cl` / MinGW `gcc` (override with `--cc <path>`).
+
+### 4. Inspect, lift to UniIR, and run via interpreter
 ```bash
 ./unirecomp inspect ./fixtures_local/demo_homebrew.pkg --json
 ./unirecomp lift ./fixtures_local/demo_mode3.gba --max-insns 60
@@ -40,7 +54,7 @@ Verifies all 4 embedded clean-room fixtures:
 ./unirecomp run ./fixtures_local/demo_folder --report folder_report.json
 ```
 
-### 4. Review with a Local AI Model (Ollama / LM Studio / llama.cpp)
+### 5. Review with a Local AI Model (Ollama / LM Studio / llama.cpp)
 Generate a structured JSON review bundle and Markdown prompt without calling any network endpoint:
 ```bash
 ./unirecomp review ./fixtures_local/demo_trap.gba \
@@ -50,13 +64,13 @@ Generate a structured JSON review bundle and Markdown prompt without calling any
 
 Or send the bundle directly to a local OpenAI-compatible or Ollama server (`http://` only, zero TLS dependency):
 ```bash
-# Example: Ollama (OpenAI-compatible endpoint)
+# Ollama
 ./unirecomp review ./fixtures_local/demo_trap.gba \
   --endpoint http://127.0.0.1:11434/v1/chat/completions \
   --model qwen2.5-coder:7b \
   --out-review trap_ai_review.md
 
-# Example: LM Studio
+# LM Studio
 ./unirecomp review ./fixtures_local/demo_homebrew.pkg \
   --endpoint http://127.0.0.1:1234/v1/chat/completions \
   --model local-model \
@@ -68,6 +82,7 @@ Or send the bundle directly to a local OpenAI-compatible or Ollama server (`http
 - `crates/ur-ir` — `UniIR` architecture-neutral IR types (`IrOp`, `IrBlock`, `IrProgram`), text & JSON formatters.
 - `crates/ur-lifter` — Real ARM7TDMI (ARMv4T + core Thumb) and x86-64 decoders lifting to `UniIR` + static CFG discovery.
 - `crates/ur-runtime` — Deterministic `UniIR` interpreter with block cache, canonical flags, `ShimTrap` hints, GBA bus/Mode 3/4 PPU/DMA3/BIOS-HLE, and POSIX/Orbis HLE platform.
+- `crates/ur-codegen` — Static AOT recompiler (`UniIR` → portable ISO C11 + `ur_aot_rt.h` → native executable) + bit-for-bit differential verifier.
 - `crates/ur-ai` — Review bundle/prompt generator and pure-Rust HTTP/1.1 client supporting `Content-Length` and chunked responses.
 - `crates/ur-cli` — Single standalone `unirecomp` / `unirecomp.exe` binary.
 - `fixtures/` — Clean-room assembly sources, `build_fixtures.py`, and prebuilt legal test artifacts.

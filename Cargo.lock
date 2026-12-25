@@ -4,9 +4,10 @@ version = 4
 
 [[package]]
 name = "unirecomp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ur-ai",
+ "ur-codegen",
  "ur-core",
  "ur-ir",
  "ur-runtime",
@@ -14,7 +15,16 @@ dependencies = [
 
 [[package]]
 name = "ur-ai"
-version = "0.1.0"
+version = "0.2.0"
+dependencies = [
+ "ur-core",
+ "ur-ir",
+ "ur-runtime",
+]
+
+[[package]]
+name = "ur-codegen"
+version = "0.2.0"
 dependencies = [
  "ur-core",
  "ur-ir",
@@ -23,25 +33,25 @@ dependencies = [
 
 [[package]]
 name = "ur-core"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "ur-ir"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ur-core",
 ]
 
 [[package]]
 name = "ur-lifter"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ur-ir",
 ]
 
 [[package]]
 name = "ur-runtime"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ur-core",
  "ur-ir",

@@ -72,6 +72,17 @@ fn doctor_and_standalone_jit_bundle_work_end_to_end() {
         rep.get("framebuffer").and_then(|f| f.get("sha256")).and_then(|s| s.as_str()),
         Some("4450f261eebc858ce2a76dbc00189678c366ea9272fa17190ac985da3e3cd4c7")
     );
+    assert!(
+        rep.get("ram_sha256")
+            .and_then(|v| v.as_str())
+            .map(|s| s.len() == 64)
+            .unwrap_or(false),
+        "standalone JIT JSON missing 64-hex ram_sha256"
+    );
+    assert!(
+        rep.get("final_regs").and_then(|v| v.as_object()).is_some(),
+        "standalone JIT JSON missing final_regs"
+    );
     assert!(bmp_out.is_file());
 
     let _ = fs::remove_dir_all(&base);

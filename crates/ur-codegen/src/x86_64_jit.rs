@@ -37,7 +37,8 @@ mod imp {
         pub thumb: u8,            // 200
         pub halted: u8,           // 201
         pub has_exit_code: u8,    // 202
-        pub _pad: [u8; 5],        // 203..208
+        pub halt_kind: u8,        // 203
+        pub _pad: [u8; 4],        // 204..208
         pub cpsr_mode: u8,        // 208
         pub cpsr_irq_disable: u8, // 209
         pub cpsr_fiq_disable: u8, // 210
@@ -84,7 +85,8 @@ mod imp {
                 thumb: 0,
                 halted: 0,
                 has_exit_code: 0,
-                _pad: [0; 5],
+                halt_kind: 0,
+                _pad: [0; 4],
                 cpsr_mode: 0x1F,
                 cpsr_irq_disable: 0,
                 cpsr_fiq_disable: 0,
@@ -151,6 +153,23 @@ mod imp {
             self.banked_sp_svc = st.banked_sp_svc;
             self.banked_lr_svc = st.banked_lr_svc;
             self.halted = st.halted as u8;
+            if let Some(reason) = st.halt_reason.as_deref() {
+                self.halt_kind = if reason.starts_with("reached max_frames") {
+                    1
+                } else if reason.starts_with("SoftReset") {
+                    2
+                } else if reason.starts_with("strict mode") {
+                    3
+                } else if reason.starts_with("unimplemented opcode") {
+                    4
+                } else if reason.starts_with("linux sys_exit") {
+                    5
+                } else if reason.starts_with("orbis sys_exit") {
+                    6
+                } else {
+                    0
+                };
+            }
             if let Some(code) = st.exit_code {
                 self.has_exit_code = 1;
                 self.exit_code = code;
@@ -337,6 +356,7 @@ mod imp {
         unsafe {
             let c = &mut *cpu;
             c.halted = 1;
+            c.halt_kind = 4;
             let trap = ShimTrap {
                 kind: TrapKind::UnimplementedOpcode,
                 guest_pc: addr,
@@ -1244,6 +1264,7 @@ mod imp {
             gba.tick(executed);
             if cfg.strict && gba.traps.len() > trap_before {
                 cpu.halted = 1;
+                cpu.halt_kind = 3;
             }
         }
 
@@ -1256,11 +1277,7 @@ mod imp {
             unique_colors: fb.unique_color_count(),
         });
         let exit_code = if cpu.has_exit_code != 0 { Some(cpu.exit_code) } else { None };
-        let halt_reason = if cpu.halted != 0 {
-            if exit_code == Some(0) { format!("reached max_frames ({})", cfg.max_frames) } else { "halted".into() }
-        } else {
-            format!("reached max_steps ({})", cfg.max_steps)
-        };
+        let halt_reason = format_jit_halt_reason(&cpu, cfg);
         let st = cpu.to_cpu_state();
         Ok((
             RunReport {
@@ -1276,6 +1293,7 @@ mod imp {
                 halt_reason,
                 stdout: String::new(),
                 final_regs: st.snapshot_regs(),
+                ram_sha256: gba.ram_sha256_hex(),
                 framebuffer: fb_sum,
                 trace,
                 tail_trace: Vec::new(),
@@ -1285,6 +1303,21 @@ mod imp {
             },
             Some(fb),
         ))
+    }
+
+    fn format_jit_halt_reason(cpu: &JitCpu, cfg: &RunConfig) -> String {
+        if cpu.halted == 0 {
+            return format!("reached max_steps ({})", cfg.max_steps);
+        }
+        match cpu.halt_kind {
+            1 => format!("reached max_frames ({})", cfg.max_frames),
+            2 => "SoftReset (SWI 0x00)".into(),
+            3 => "strict mode aborted on shim trap".into(),
+            4 => format!("unimplemented opcode at 0x{:x}", cpu.pc),
+            5 => format!("linux sys_exit({})", cpu.exit_code as u64),
+            6 => format!("orbis sys_exit({})", cpu.exit_code as u64),
+            _ => "halted".into(),
+        }
     }
 
     fn run_elf_jit(
@@ -1325,6 +1358,7 @@ mod imp {
             let _ = (blk.func)(&mut cpu, (&mut plat as *mut PosixOrbisPlatform) as *mut c_void, &CALLBACKS);
             if cfg.strict && plat.traps.len() > trap_before {
                 cpu.halted = 1;
+                cpu.halt_kind = 3;
             }
         }
 
@@ -1337,11 +1371,7 @@ mod imp {
         });
         let frames_rendered = if plat.framebuffer.is_some() { 1 } else { 0 };
         let exit_code = if cpu.has_exit_code != 0 { Some(cpu.exit_code) } else { None };
-        let halt_reason = if cpu.halted != 0 {
-            format!("{} exit({exit_code:?})", abi.as_str())
-        } else {
-            format!("reached max_steps ({})", cfg.max_steps)
-        };
+        let halt_reason = format_jit_halt_reason(&cpu, cfg);
         let st = cpu.to_cpu_state();
         Ok((
             RunReport {
@@ -1357,6 +1387,7 @@ mod imp {
                 halt_reason,
                 stdout: plat.stdout_lossy(),
                 final_regs: st.snapshot_regs(),
+                ram_sha256: plat.ram_sha256_hex(),
                 framebuffer: fb_sum,
                 trace,
                 tail_trace: Vec::new(),

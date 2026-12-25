@@ -239,4 +239,16 @@ impl PosixOrbisPlatform {
     pub fn stdout_lossy(&self) -> String {
         String::from_utf8_lossy(&self.stdout).to_string()
     }
+
+    pub fn ram_sha256_hex(&self) -> String {
+        let mut h = ur_core::sha256::Sha256::new();
+        for (&base, buf) in &self.pages {
+            if buf.iter().all(|&b| b == 0) {
+                continue;
+            }
+            h.update(&base.to_le_bytes());
+            h.update(&buf[..]);
+        }
+        h.finalize_hex()
+    }
 }

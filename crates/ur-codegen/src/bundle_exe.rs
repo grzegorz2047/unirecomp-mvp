@@ -194,18 +194,34 @@ pub fn maybe_run_embedded_bundle() -> Result<bool, String> {
             None => JsonValue::Null,
         };
         let traps_json = JsonValue::Array(report.traps.iter().map(|t| t.to_json()).collect());
+        let regs_json = JsonValue::Object(
+            report
+                .final_regs
+                .iter()
+                .map(|(k, v)| (k.clone(), JsonValue::String(v.clone())))
+                .collect(),
+        );
+        let pc_str = report
+            .final_regs
+            .iter()
+            .find(|(k, _)| k == "pc" || k == "rip")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| "0x0".into());
         let obj = JsonValue::obj(vec![
             ("mode", JsonValue::String("native-x86_64-jit".into())),
             ("arch", JsonValue::String(report.arch)),
             ("abi", JsonValue::String(report.abi)),
             ("steps_executed", JsonValue::Number(report.steps_executed as f64)),
             ("frames_rendered", JsonValue::Number(report.frames_rendered as f64)),
+            ("pc", JsonValue::String(pc_str)),
             (
                 "exit_code",
                 report.exit_code.map(|c| JsonValue::Number(c as f64)).unwrap_or(JsonValue::Null),
             ),
             ("halt_reason", JsonValue::String(report.halt_reason)),
             ("stdout", JsonValue::String(report.stdout)),
+            ("final_regs", regs_json),
+            ("ram_sha256", JsonValue::String(report.ram_sha256)),
             ("framebuffer", fb_json),
             ("traps", traps_json),
         ]);

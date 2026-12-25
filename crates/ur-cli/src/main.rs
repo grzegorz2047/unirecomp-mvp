@@ -75,9 +75,9 @@ USAGE:
   unirecomp inspect <path> [--json]
   unirecomp lift <path> [--max-insns N] [--format text|json]
   unirecomp run <path> [--jit] [--max-steps N] [--max-frames N] [--out-fb out.bmp] [--report report.json] [--trace N] [--strict] [--abi linux|orbis]
-  unirecomp recompile <path> --out-dir <DIR> [--build] [--verify] [--trace-guided] [--backend auto|c11|jit] [--cc <COMPILER>] [--max-insns N] [--max-steps N] [--max-frames N] [--abi linux|orbis] [--json]
-  unirecomp diagnose --all --out-dir <DIR> [--with-aot] [--cc <COMPILER>] [--max-insns N] [--max-steps N] [--max-frames N] [--json]
-  unirecomp diagnose <path> [--out-dir <DIR>] [--with-aot] [--cc <COMPILER>] [--max-insns N] [--max-steps N] [--max-frames N] [--abi linux|orbis] [--json]
+  unirecomp recompile <path> --out-dir <DIR> [--build] [--verify] [--trace-guided] [--trace-steps N] [--backend auto|c11|jit] [--cc <COMPILER>] [--max-insns N] [--max-steps N] [--max-frames N] [--abi linux|orbis] [--json]
+  unirecomp diagnose --all --out-dir <DIR> [--with-aot] [--trace-steps N] [--cc <COMPILER>] [--max-insns N] [--max-steps N] [--max-frames N] [--json]
+  unirecomp diagnose <path> [--out-dir <DIR>] [--with-aot] [--trace-steps N] [--cc <COMPILER>] [--max-insns N] [--max-steps N] [--max-frames N] [--abi linux|orbis] [--json]
   unirecomp review <path> [alias for diagnose; also supports --out-bundle, --out-prompt, --endpoint, --model, --api-key, --out-review]
   unirecomp selftest [--out-dir DIR] [--json]
   unirecomp extract-fixtures <DIR>
@@ -315,6 +315,9 @@ fn cmd_recompile(args: &[String]) -> Result<(), String> {
     };
 
     let trace_guided = args.iter().any(|a| a == "--trace-guided");
+    let user_trace_steps = parse_flag_value(args, "--trace-steps")
+        .map(|s| s.parse::<u64>().map_err(|e| format!("invalid --trace-steps: {e}")))
+        .transpose()?;
     let user_max_insns = parse_flag_value(args, "--max-insns")
         .map(|s| s.parse::<usize>().map_err(|e| format!("invalid --max-insns: {e}")))
         .transpose()?;
@@ -330,6 +333,7 @@ fn cmd_recompile(args: &[String]) -> Result<(), String> {
         run_cfg.max_frames = v.parse().map_err(|e| format!("invalid --max-frames: {e}"))?;
     }
     run_cfg.abi_override = abi_override.clone();
+    let eff_trace_steps = user_trace_steps.unwrap_or(run_cfg.max_steps);
 
     let target = load_target(Path::new(path)).map_err(|e| e.to_string())?;
     let opts = RecompileOptions {
@@ -340,6 +344,8 @@ fn cmd_recompile(args: &[String]) -> Result<(), String> {
         cc,
         abi_override,
         trace_guided,
+        trace_max_steps: Some(eff_trace_steps),
+        trace_max_frames: Some(run_cfg.max_frames),
         ..RecompileOptions::default()
     };
     let result = recompile_target(&target, &opts)?;
@@ -349,7 +355,13 @@ fn cmd_recompile(args: &[String]) -> Result<(), String> {
             .binary_path
             .as_deref()
             .ok_or("verification requested but no AOT binary was produced")?;
-        Some(verify_aot_against_interpreter(&target, bin, &run_cfg)?)
+        let mut d = verify_aot_against_interpreter(&target, bin, &run_cfg)?;
+        d.trace_steps = if trace_guided {
+            Some(eff_trace_steps)
+        } else {
+            None
+        };
+        Some(d)
     } else {
         None
     };
@@ -386,18 +398,29 @@ fn cmd_recompile(args: &[String]) -> Result<(), String> {
             }
         }
         if let Some(d) = &diff {
+            let trace_label = match d.trace_steps {
+                Some(ts) => format!("trace={ts}/verify={} ", d.verify_steps),
+                None => format!("verify={} ", d.verify_steps),
+            };
             println!(
-                "Differential verify: [{}] interp={} ms vs target={} ms | exit={} stdout={} fb_sha={} traps={}",
+                "Differential verify: [{}] {trace_label}interp={} ms vs target={} ms | steps={} exit={} halt={} stdout={} regs={} ram={} fb_sha={} traps={}",
                 if d.passed { "PASS" } else { "FAIL" },
                 d.interp_ms,
                 d.aot_ms,
+                d.steps_match,
                 d.exit_code_match,
+                d.halt_reason_match,
                 d.stdout_match,
+                d.final_regs_match,
+                d.ram_sha_match,
                 d.fb_sha_match,
                 d.traps_match
             );
             if let Some(sha) = &d.aot_fb_sha {
                 println!("  FB SHA-256:    {sha}");
+            }
+            if let Some(sha) = &d.aot_ram_sha {
+                println!("  RAM SHA-256:   {sha}");
             }
             for m in &d.mismatches {
                 println!("  MISMATCH:      {m}");
@@ -417,6 +440,7 @@ struct DiagnoseOpts {
     ir_max_insns: usize,
     aot_max_insns: usize,
     with_aot: bool,
+    trace_steps: Option<u64>,
     cc: Option<String>,
     run_cfg: RunConfig,
     as_json: bool,
@@ -437,6 +461,9 @@ fn cmd_diagnose(args: &[String]) -> Result<(), String> {
     let as_json = args.iter().any(|a| a == "--json");
     let out_dir = parse_flag_value(args, "--out-dir").map(PathBuf::from);
     let cc = parse_flag_value(args, "--cc").map(|s| s.to_string());
+    let trace_steps = parse_flag_value(args, "--trace-steps")
+        .map(|s| s.parse::<u64>().map_err(|e| format!("invalid --trace-steps: {e}")))
+        .transpose()?;
     let user_max_insns = parse_flag_value(args, "--max-insns")
         .map(|s| s.parse::<usize>().map_err(|e| format!("invalid --max-insns: {e}")))
         .transpose()?;
@@ -459,6 +486,7 @@ fn cmd_diagnose(args: &[String]) -> Result<(), String> {
         ir_max_insns: user_max_insns.unwrap_or(200),
         aot_max_insns: user_max_insns.unwrap_or(2000),
         with_aot,
+        trace_steps,
         cc,
         run_cfg,
         as_json,
@@ -647,7 +675,7 @@ fn diagnose_one_target(
     opts: &DiagnoseOpts,
 ) -> Result<DiagnosedTarget, String> {
     let ir = lift_target_cfg(target, opts.ir_max_insns).ok();
-    let (interp_report, interp_error, fb, trace_prog) =
+    let (interp_report, interp_error, fb, _full_trace_prog) =
         match run_target_with_trace(target, &opts.run_cfg) {
             Ok((r, fb, tp)) => (Some(r), None, fb, Some(tp)),
             Err(e) => (None, Some(e), None, None),
@@ -666,51 +694,73 @@ fn diagnose_one_target(
     let mut aot_error = None;
     let mut temp_aot_dir: Option<PathBuf> = None;
 
-    if opts.with_aot && interp_report.is_some() {
-        let aot_dir = if let Some(d) = out_dir {
-            d.join("aot")
-        } else {
-            let safe: String = label
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-                .collect();
-            let tmp = env::temp_dir().join(format!("unirecomp_diag_aot_{}_{safe}", process::id()));
-            temp_aot_dir = Some(tmp.clone());
-            tmp
-        };
-        let rec_opts = RecompileOptions {
-            out_dir: aot_dir,
-            max_insns: opts.aot_max_insns,
-            build: true,
-            backend: RecompileBackend::Auto,
-            cc: opts.cc.clone(),
-            abi_override: opts.run_cfg.abi_override.clone(),
-            trace_guided: true,
-            ..RecompileOptions::default()
-        };
-        let rec_res = if let Some(tp) = trace_prog {
-            let static_prog = lift_target_cfg(target, opts.aot_max_insns);
-            match static_prog {
-                Ok(sp) => {
-                    let merged = merge_ir_programs(sp, tp, opts.aot_max_insns.max(25_000));
-                    recompile_target_with_program(target, &merged, &rec_opts)
+    if opts.with_aot {
+        if let Some(ref ir_rep) = interp_report {
+            let aot_dir = if let Some(d) = out_dir {
+                d.join("aot")
+            } else {
+                let safe: String = label
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                    .collect();
+                let tmp = env::temp_dir().join(format!("unirecomp_diag_aot_{}_{safe}", process::id()));
+                temp_aot_dir = Some(tmp.clone());
+                tmp
+            };
+            // Record trace for N steps and verify AOT on >= 2N steps so missing blocks beyond the trace surface.
+            let trace_steps = opts.trace_steps.unwrap_or_else(|| {
+                if ir_rep.steps_executed >= 2 {
+                    ir_rep.steps_executed / 2
+                } else {
+                    ir_rep.steps_executed
                 }
-                Err(_) => recompile_target_with_program(target, &tp, &rec_opts),
-            }
-        } else {
-            recompile_target(target, &rec_opts)
-        };
-        match rec_res {
-            Ok(res) => {
-                if let Some(bin) = res.binary_path.as_deref() {
-                    match verify_aot_against_interpreter(target, bin, &opts.run_cfg) {
-                        Ok(diff) => aot_diff = Some(diff),
-                        Err(e) => aot_error = Some(e),
+            });
+            let verify_steps = opts.run_cfg.max_steps.max(trace_steps.saturating_mul(2));
+            let trace_cfg = RunConfig {
+                max_steps: trace_steps,
+                ..opts.run_cfg.clone()
+            };
+            let verify_cfg = RunConfig {
+                max_steps: verify_steps,
+                ..opts.run_cfg.clone()
+            };
+            let rec_opts = RecompileOptions {
+                out_dir: aot_dir,
+                max_insns: opts.aot_max_insns,
+                build: true,
+                backend: RecompileBackend::Auto,
+                cc: opts.cc.clone(),
+                abi_override: opts.run_cfg.abi_override.clone(),
+                trace_guided: true,
+                trace_max_steps: Some(trace_steps),
+                trace_max_frames: Some(opts.run_cfg.max_frames),
+                ..RecompileOptions::default()
+            };
+            let rec_res = match run_target_with_trace(target, &trace_cfg) {
+                Ok((_, _, aot_trace_prog)) => match lift_target_cfg(target, opts.aot_max_insns) {
+                    Ok(sp) => {
+                        let merged = merge_ir_programs(sp, aot_trace_prog, opts.aot_max_insns.max(25_000));
+                        recompile_target_with_program(target, &merged, &rec_opts)
                     }
+                    Err(_) => recompile_target_with_program(target, &aot_trace_prog, &rec_opts),
+                },
+                Err(e) => Err(e),
+            };
+            match rec_res {
+                Ok(res) => {
+                    if let Some(bin) = res.binary_path.as_deref() {
+                        match verify_aot_against_interpreter(target, bin, &verify_cfg) {
+                            Ok(mut diff) => {
+                                diff.trace_steps = Some(trace_steps);
+                                aot_diff = Some(diff);
+                            }
+                            Err(e) => aot_error = Some(e),
+                        }
+                    }
+                    aot_result = Some(res);
                 }
-                aot_result = Some(res);
+                Err(e) => aot_error = Some(e),
             }
-            Err(e) => aot_error = Some(e),
         }
     }
 

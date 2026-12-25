@@ -93,6 +93,25 @@ fn diagnose_all_with_aot_generates_complete_pack() {
             .find(|c| c.get("name").and_then(|v| v.as_str()) == Some("aot_c11_parity"))
             .and_then(|c| c.get("status").and_then(|v| v.as_str()));
         assert_eq!(aot_status, Some("pass"), "{id} aot_c11_parity failed: {scorecard:?}");
+
+        let dv = parsed
+            .get("aot_c11")
+            .and_then(|v| v.get("differential_verify"))
+            .expect("missing aot_c11.differential_verify");
+        let ts = dv.get("trace_steps").and_then(|v| v.as_f64()).expect("missing trace_steps") as u64;
+        let vs = dv.get("verify_steps").and_then(|v| v.as_f64()).expect("missing verify_steps") as u64;
+        assert!(
+            vs >= ts.saturating_mul(2),
+            "{id}: expected verify_steps ({vs}) >= 2 * trace_steps ({ts})"
+        );
+        for flag in ["steps_match", "halt_reason_match", "final_regs_match", "ram_sha_match"] {
+            assert_eq!(
+                dv.get(flag).and_then(|v| v.as_bool()),
+                Some(true),
+                "{id}: expected {flag}=true, got {:?}",
+                dv.get("mismatches")
+            );
+        }
     }
 
     let _ = fs::remove_dir_all(&out_dir);
@@ -137,4 +156,119 @@ fn diagnose_single_trap_json_reports_warn_and_ascii_preview() {
     assert!(!ascii.trim().is_empty(), "ASCII preview must be non-empty");
 
     let _ = fs::remove_dir_all(&fix_dir);
+}
+
+#[test]
+fn diagnose_with_aot_traces_n_and_verifies_2n_catches_late_indirect_block() {
+    let bin = env!("CARGO_BIN_EXE_unirecomp");
+    let dir = unique_temp_dir("diag_n_vs_2n");
+    let rom_path = dir.join("late_iwram.gba");
+
+    // Clean-room GBA ROM: DMA3 copies a 4-word IWRAM stub + target pointer to 0x0300_1000,
+    // loops 300 times (~600 steps), then loads the pointer from IWRAM (opaque to static CFG),
+    // calls 0x0300_1000 indirectly via bx r3, and halts via SWI 0x00.
+    let mut rom = vec![0u8; 4096];
+    rom[0..4].copy_from_slice(&0xEA00_002Eu32.to_le_bytes()); // b 0x0800_00C0
+    rom[0xA0..0xAA].copy_from_slice(b"URLATEIWRM");
+    rom[0xAC..0xB0].copy_from_slice(b"URT2");
+    rom[0xB0..0xB2].copy_from_slice(b"UR");
+    rom[0xB2] = 0x96;
+    let mut chk: u8 = 0;
+    for &b in &rom[0xA0..0xBD] {
+        chk = chk.wrapping_sub(b);
+    }
+    rom[0xBD] = chk.wrapping_sub(0x19);
+
+    let mut code: Vec<u32> = Vec::new();
+    let mut lits: Vec<u32> = Vec::new();
+    let mut fixups: Vec<(usize, u32, usize)> = Vec::new();
+    let mut ldr_lit = |code: &mut Vec<u32>, rd: u32, val: u32| {
+        let li = lits.len();
+        lits.push(val);
+        fixups.push((code.len(), rd, li));
+        code.push(0);
+    };
+    ldr_lit(&mut code, 0, 0x0400_00D4); // DMA3SAD
+    let dma_src_fix = code.len();
+    code.push(0);
+    ldr_lit(&mut code, 2, 0x0300_1000);
+    ldr_lit(&mut code, 3, 0x8400_0004); // en | 32-bit | 4 words
+    code.push(0xE580_1000); // str r1, [r0, #0]
+    code.push(0xE580_2004); // str r2, [r0, #4]
+    code.push(0xE580_3008); // str r3, [r0, #8]
+    ldr_lit(&mut code, 5, 300); // ~600 loop steps
+    let loop_idx = code.len();
+    code.push(0xE255_5001); // subs r5, r5, #1
+    let back = ((loop_idx as i32) - ((code.len() as i32) + 2)) & 0x00FF_FFFF;
+    code.push(0x1A00_0000 | (back as u32)); // bne loop
+    ldr_lit(&mut code, 0, 0x0200_0000);
+    ldr_lit(&mut code, 1, 0xCAFE_BABE);
+    ldr_lit(&mut code, 4, 0x0300_100C);
+    code.push(0xE594_3000); // ldr r3, [r4] -> opaque runtime target 0x0300_1000
+    code.push(0xE1A0_E00F); // mov lr, pc (-> swi 0x00)
+    code.push(0xE12F_FF13); // bx r3
+    code.push(0xEF00_0000); // swi 0x00 (SoftReset)
+    code.push(0xEAFF_FFFE); // b .
+
+    let payload_idx = code.len();
+    code.push(0xE580_1000); // str r1, [r0]
+    code.push(0xE12F_FF1E); // bx lr
+    code.push(0xE1A0_0000); // nop
+    code.push(0x0300_1000); // indirect target pointer
+
+    let lit_base = 0x0800_00C0u32 + (code.len() as u32) * 4;
+    let payload_addr = 0x0800_00C0u32 + (payload_idx as u32) * 4;
+    let dma_src_li = lits.len();
+    lits.push(payload_addr);
+    fixups.push((dma_src_fix, 1, dma_src_li));
+    for (ci, rd, li) in fixups {
+        let pc_val = 0x0800_00C0u32 + (ci as u32) * 4 + 8;
+        let tgt = lit_base + (li as u32) * 4;
+        code[ci] = 0xE59F_0000 | (rd << 12) | (tgt - pc_val);
+    }
+    code.extend_from_slice(&lits);
+    for (i, w) in code.iter().enumerate() {
+        let off = 0xC0 + i * 4;
+        rom[off..off + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    fs::write(&rom_path, &rom).unwrap();
+
+    let output = Command::new(bin)
+        .args([
+            "diagnose",
+            rom_path.to_str().unwrap(),
+            "--max-steps",
+            "1000",
+            "--with-aot",
+            "--json",
+        ])
+        .output()
+        .expect("diagnose late_iwram failed");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "diagnose failed:\n{stdout}\n{stderr}");
+
+    let parsed = parse_json(&stdout).expect("invalid JSON");
+    let dv = parsed
+        .get("aot_c11")
+        .and_then(|v| v.get("differential_verify"))
+        .expect("missing differential_verify");
+    let ts = dv.get("trace_steps").and_then(|v| v.as_f64()).unwrap() as u64;
+    let vs = dv.get("verify_steps").and_then(|v| v.as_f64()).unwrap() as u64;
+    assert!(ts <= 320, "expected trace_steps <= 320, got {ts}");
+    assert!(vs >= ts * 2, "expected verify_steps ({vs}) >= 2 * trace_steps ({ts})");
+    assert_eq!(dv.get("static_cfg_incomplete").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(dv.get("passed").and_then(|v| v.as_bool()), Some(false));
+
+    let aot_status = parsed
+        .get("scorecard")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .find(|c| c.get("name").and_then(|v| v.as_str()) == Some("aot_c11_parity"))
+        })
+        .and_then(|c| c.get("status").and_then(|v| v.as_str()));
+    assert_eq!(aot_status, Some("warn"), "expected aot_c11_parity=warn");
+
+    let _ = fs::remove_dir_all(&dir);
 }

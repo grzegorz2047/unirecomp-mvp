@@ -45,6 +45,7 @@ mod tests {
                 abi_override: None,
                 embed_limit_bytes: 256 * 1024,
                 trace_guided: false,
+                ..RecompileOptions::default()
             };
             let res = recompile_target(&target, &opts)
                 .unwrap_or_else(|e| panic!("recompile failed for {label}: {e}"));
@@ -52,7 +53,15 @@ mod tests {
             let diff = verify_aot_against_interpreter(&target, &bin, &RunConfig::default())
                 .unwrap_or_else(|e| panic!("verify failed for {label}: {e}"));
             assert!(
-                diff.passed,
+                diff.passed
+                    && diff.steps_match
+                    && diff.halt_reason_match
+                    && diff.final_regs_match
+                    && diff.ram_sha_match
+                    && diff.exit_code_match
+                    && diff.stdout_match
+                    && diff.fb_sha_match
+                    && diff.traps_match,
                 "differential mismatch for {label}: {:?}",
                 diff.mismatches
             );
@@ -208,11 +217,24 @@ mod tests {
             abi_override: None,
             embed_limit_bytes: 256 * 1024,
             trace_guided: true,
+            ..RecompileOptions::default()
         };
         let res = recompile_target(&target, &opts).expect("trace-guided recompile failed");
         let bin = res.binary_path.expect("native binary built");
         let diff = verify_aot_against_interpreter(&target, &bin, &cfg).expect("verify failed");
-        assert!(diff.passed, "trace-guided AOT mismatch: {:?}", diff.mismatches);
+        assert!(
+            diff.passed
+                && diff.steps_match
+                && diff.halt_reason_match
+                && diff.final_regs_match
+                && diff.ram_sha_match
+                && diff.exit_code_match
+                && diff.stdout_match
+                && diff.fb_sha_match
+                && diff.traps_match,
+            "trace-guided AOT mismatch: {:?}",
+            diff.mismatches
+        );
         assert!(!diff.static_cfg_incomplete, "trace-guided AOT must lift IWRAM routine");
         let _ = fs::remove_dir_all(&base);
     }
@@ -294,6 +316,7 @@ mod tests {
             abi_override: None,
             embed_limit_bytes: 256 * 1024,
             trace_guided: false,
+            ..RecompileOptions::default()
         };
         let res = recompile_target(&target, &opts).expect("recompile key_wait failed");
         let bin = res.binary_path.expect("native binary built");
@@ -382,6 +405,7 @@ mod tests {
             abi_override: None,
             embed_limit_bytes: 256 * 1024,
             trace_guided: false,
+            ..RecompileOptions::default()
         };
         let res = recompile_target_with_program(&target, &merged, &opts)
             .expect("recompile thumb_loop failed");
@@ -447,6 +471,7 @@ mod tests {
             abi_override: None,
             embed_limit_bytes: 256 * 1024,
             trace_guided: false,
+            ..RecompileOptions::default()
         };
         let res = recompile_target(&target, &opts).expect("recompile demo_homebrew failed");
         let bin = res.binary_path.expect("native binary built");
@@ -492,5 +517,136 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn trace_guided_honors_user_max_steps_above_2m_and_detects_short_trace() {
+        use ur_core::formats::detect::load_bytes;
+
+        // Clean-room GBA ROM: DMA3 copies a 4-word IWRAM routine + target pointer to 0x0300_1000,
+        // loops 1_025_000 times (~2_050_000 steps > old 2M hardcoded default), then loads the
+        // runtime target pointer from IWRAM (opaque to static CFG), calls 0x0300_1000 via bx r3
+        // (writes 0xCAFE_BABE to EWRAM 0x0200_0000), and halts via SWI 0x00.
+        let mut code: Vec<u32> = Vec::new();
+        let mut lits: Vec<u32> = Vec::new();
+        let mut fixups: Vec<(usize, u32, usize)> = Vec::new();
+        let mut ldr_lit = |code: &mut Vec<u32>, rd: u32, val: u32| {
+            let li = lits.len();
+            lits.push(val);
+            fixups.push((code.len(), rd, li));
+            code.push(0);
+        };
+        ldr_lit(&mut code, 0, 0x0400_00D4); // DMA3SAD
+        let dma_src_fix = code.len();
+        code.push(0);
+        ldr_lit(&mut code, 2, 0x0300_1000);
+        ldr_lit(&mut code, 3, 0x8400_0004); // en | 32-bit | 4 words
+        code.push(0xE580_1000); // str r1, [r0, #0]
+        code.push(0xE580_2004); // str r2, [r0, #4]
+        code.push(0xE580_3008); // str r3, [r0, #8]
+        ldr_lit(&mut code, 5, 1_025_000);
+        let loop_idx = code.len();
+        code.push(0xE255_5001); // subs r5, r5, #1
+        let back = ((loop_idx as i32) - ((code.len() as i32) + 2)) & 0x00FF_FFFF;
+        code.push(0x1A00_0000 | (back as u32)); // bne loop
+        ldr_lit(&mut code, 0, 0x0200_0000);
+        ldr_lit(&mut code, 1, 0xCAFE_BABE);
+        ldr_lit(&mut code, 4, 0x0300_100C);
+        code.push(0xE594_3000); // ldr r3, [r4] -> 0x0300_1000 at runtime
+        code.push(0xE1A0_E00F); // mov lr, pc (-> swi 0x00)
+        code.push(0xE12F_FF13); // bx r3
+        code.push(0xEF00_0000); // swi 0x00 (SoftReset)
+        code.push(0xEAFF_FFFE); // b .
+
+        let payload_idx = code.len();
+        code.push(0xE580_1000); // str r1, [r0]
+        code.push(0xE12F_FF1E); // bx lr
+        code.push(0xE1A0_0000); // nop
+        code.push(0x0300_1000); // target pointer
+
+        let lit_base = 0x0800_00C0u32 + (code.len() as u32) * 4;
+        let payload_addr = 0x0800_00C0u32 + (payload_idx as u32) * 4;
+        let dma_src_li = lits.len();
+        lits.push(payload_addr);
+        fixups.push((dma_src_fix, 1, dma_src_li));
+        for (ci, rd, li) in fixups {
+            let pc_val = 0x0800_00C0u32 + (ci as u32) * 4 + 8;
+            let tgt = lit_base + (li as u32) * 4;
+            code[ci] = 0xE59F_0000 | (rd << 12) | (tgt - pc_val);
+        }
+        code.extend_from_slice(&lits);
+        let mut code_bytes = Vec::with_capacity(code.len() * 4);
+        for w in code {
+            code_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let rom = build_gba_test_rom("URLONGTRACE", &code_bytes);
+        let target = load_bytes("mem://long_trace.gba", "long_trace.gba", "gba", rom).unwrap();
+
+        let verify_cfg = RunConfig {
+            max_steps: 2_100_000,
+            max_frames: 2,
+            ..RunConfig::default()
+        };
+
+        // Case A: short trace (100k) misses the late IWRAM block reached after ~2.05M steps.
+        let base_short = std::env::temp_dir().join("ur_codegen_long_trace_short");
+        let _ = fs::remove_dir_all(&base_short);
+        let opts_short = RecompileOptions {
+            out_dir: base_short.clone(),
+            max_insns: 2000,
+            build: true,
+            backend: RecompileBackend::C11,
+            trace_guided: true,
+            trace_max_steps: Some(100_000),
+            trace_max_frames: Some(2),
+            ..RecompileOptions::default()
+        };
+        let res_short = recompile_target(&target, &opts_short).expect("short trace recompile failed");
+        let bin_short = res_short.binary_path.expect("short binary built");
+        let diff_short = verify_aot_against_interpreter(&target, &bin_short, &verify_cfg)
+            .expect("short verify failed");
+        assert!(!diff_short.passed, "short trace must fail verification on 2.1M steps");
+        assert!(diff_short.static_cfg_incomplete, "short trace must report missing AOT block");
+        assert!(!diff_short.steps_match, "short trace steps must differ");
+        assert!(!diff_short.halt_reason_match, "short trace halt_reason must differ");
+        assert!(!diff_short.ram_sha_match, "short trace ram_sha256 must differ");
+        let _ = fs::remove_dir_all(&base_short);
+
+        // Case B: full trace (2.1M > old 2M hardcoded default) lifts IWRAM block and matches everything.
+        let base_full = std::env::temp_dir().join("ur_codegen_long_trace_full");
+        let _ = fs::remove_dir_all(&base_full);
+        let opts_full = RecompileOptions {
+            out_dir: base_full.clone(),
+            max_insns: 2000,
+            build: true,
+            backend: RecompileBackend::C11,
+            trace_guided: true,
+            trace_max_steps: Some(2_100_000),
+            trace_max_frames: Some(2),
+            ..RecompileOptions::default()
+        };
+        let res_full = recompile_target(&target, &opts_full).expect("full trace recompile failed");
+        let bin_full = res_full.binary_path.expect("full binary built");
+        let diff_full = verify_aot_against_interpreter(&target, &bin_full, &verify_cfg)
+            .expect("full verify failed");
+        assert!(
+            diff_full.passed
+                && !diff_full.static_cfg_incomplete
+                && diff_full.steps_match
+                && diff_full.halt_reason_match
+                && diff_full.final_regs_match
+                && diff_full.ram_sha_match
+                && diff_full.exit_code_match
+                && diff_full.fb_sha_match
+                && diff_full.traps_match,
+            "full trace >2M mismatch: {:?}",
+            diff_full.mismatches
+        );
+        assert!(
+            diff_full.interp_steps > 2_000_000,
+            "expected > 2M steps executed, got {}",
+            diff_full.interp_steps
+        );
+        let _ = fs::remove_dir_all(&base_full);
     }
 }

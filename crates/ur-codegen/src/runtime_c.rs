@@ -821,7 +821,7 @@ static inline void ur_record_unimpl_opcode(UrCpu *cpu, UrTrapList *traps, uint64
 #define UR_GBA_ROM_BASE        0x08000000ULL
 #define UR_GBA_SRAM_BASE       0x0E000000ULL
 #define UR_GBA_BIOS_IRQ_RET    0x00000138ULL
-#define UR_GBA_CYCLES_PER_STEP 16ULL
+/* @@UR_GBA_CLOCK_CONSTANTS@@ */
 
 static inline int32_t ur_asr32(int32_t v, uint32_t sh) {
     if (sh == 0u) return v;
@@ -918,7 +918,7 @@ typedef struct {
     uint32_t frames_presented;
     uint32_t vblank_frames;
     uint16_t vcount;
-    uint64_t step_accum;
+    uint64_t cycles;
     bool enable_test_trap_mmio;
     UrTrapList traps;
 } UrGba;
@@ -1093,7 +1093,6 @@ static inline void ur_gba_sync_timer_io(UrGba *g, size_t ch) {
 }
 
 static inline void ur_gba_tick_timers(UrGba *g, uint64_t cycles) {
-    static const uint64_t PRESCALERS[4] = { 1ULL, 64ULL, 256ULL, 1024ULL };
     uint64_t prev_overflows = 0ULL;
     for (size_t ch = 0u; ch < 4u; ch++) {
         uint16_t ctrl = g->timer_ctrl[ch];
@@ -1105,7 +1104,7 @@ static inline void ur_gba_tick_timers(UrGba *g, uint64_t cycles) {
         if (ch > 0u && (ctrl & 0x04u) != 0u) {
             inc = prev_overflows;
         } else {
-            uint64_t prescaler = PRESCALERS[ctrl & 3u];
+            uint64_t prescaler = UR_GBA_TIMER_PRESCALERS[ctrl & 3u];
             uint64_t total = (uint64_t)g->timer_sub[ch] + cycles;
             g->timer_sub[ch] = (uint32_t)(total % prescaler);
             inc = total / prescaler;
@@ -1212,20 +1211,44 @@ static inline void ur_gba_run_dma_timing(UrGba *g, uint16_t expected_timing) {
     }
 }
 
-static inline void ur_gba_tick(UrGba *g, uint64_t steps) {
-    uint64_t prev_accum = g->step_accum;
-    uint16_t prev_line = g->vcount;
-    g->step_accum += steps;
-    uint64_t prev_vb = (prev_accum + 4352ULL) / 14592ULL;
-    uint64_t new_vb = (g->step_accum + 4352ULL) / 14592ULL;
-    g->vblank_frames += (uint32_t)(new_vb - prev_vb);
-    uint16_t new_line = (uint16_t)((g->step_accum / 64ULL) % 228ULL);
-    bool crossed_frame = (g->step_accum / 14592ULL) > (prev_accum / 14592ULL);
+static inline uint64_t ur_gba_audio_samples_elapsed(const UrGba *g) {
+    return g->cycles / UR_GBA_CYCLES_PER_AUDIO_SAMPLE;
+}
+
+static inline bool ur_gba_has_active_dma_timing(const UrGba *g, uint16_t expected_timing) {
+    for (size_t ch = 0u; ch < 4u; ch++) {
+        size_t base = 0xB0u + ch * 12u;
+        uint16_t cnt_h = (uint16_t)((uint16_t)g->io[base + 10] | ((uint16_t)g->io[base + 11] << 8));
+        if ((cnt_h & 0x8000u) != 0u && ((cnt_h >> 12) & 3u) == expected_timing) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static inline void ur_gba_advance_cycles(UrGba *g, uint64_t delta) {
+    if (delta == 0ULL) return;
+    uint64_t prev = g->cycles;
+    uint64_t next = prev + delta;
+    g->cycles = next;
+
+    uint64_t prev_total_lines = prev / UR_GBA_CYCLES_PER_SCANLINE;
+    uint64_t next_total_lines = next / UR_GBA_CYCLES_PER_SCANLINE;
+    uint64_t lines_crossed = (next_total_lines >= prev_total_lines) ? (next_total_lines - prev_total_lines) : 0ULL;
+    uint16_t prev_line = (uint16_t)(prev_total_lines % UR_GBA_TOTAL_SCANLINES);
+    uint16_t new_line = (uint16_t)(next_total_lines % UR_GBA_TOTAL_SCANLINES);
+
+    uint64_t prev_vb = (UINT64_MAX - prev < UR_GBA_VBLANK_OFFSET ? UINT64_MAX : prev + UR_GBA_VBLANK_OFFSET) / UR_GBA_CYCLES_PER_FRAME;
+    uint64_t next_vb = (UINT64_MAX - next < UR_GBA_VBLANK_OFFSET ? UINT64_MAX : next + UR_GBA_VBLANK_OFFSET) / UR_GBA_CYCLES_PER_FRAME;
+    uint64_t vblanks_crossed = (next_vb >= prev_vb) ? (next_vb - prev_vb) : 0ULL;
+    g->vblank_frames += (uint32_t)vblanks_crossed;
+
     g->vcount = new_line;
     g->io[0x06] = (uint8_t)(new_line & 0xFFu);
     g->io[0x07] = (uint8_t)((new_line >> 8) & 0xFFu);
+
     uint16_t lyc = (uint16_t)g->io[0x05];
-    if (new_line >= 160u) {
+    if (new_line >= (uint16_t)UR_GBA_VISIBLE_SCANLINES) {
         g->io[0x04] |= 0x01u;
     } else {
         g->io[0x04] &= (uint8_t)~0x01u;
@@ -1235,21 +1258,42 @@ static inline void ur_gba_tick(UrGba *g, uint64_t steps) {
     } else {
         g->io[0x04] &= (uint8_t)~0x04u;
     }
-    if (new_line != prev_line || crossed_frame) {
-        if (new_line == lyc && (g->io[0x04] & 0x20u) != 0u) {
+
+    if (lines_crossed > 0ULL && lyc < (uint16_t)UR_GBA_TOTAL_SCANLINES && (g->io[0x04] & 0x20u) != 0u) {
+        uint64_t dist = ((uint64_t)lyc + UR_GBA_TOTAL_SCANLINES - (uint64_t)prev_line) % UR_GBA_TOTAL_SCANLINES;
+        if (lines_crossed >= UR_GBA_TOTAL_SCANLINES || (dist > 0ULL && dist <= lines_crossed)) {
             g->io[0x202] |= 0x04u;
         }
-        if (new_line < 160u) {
-            ur_gba_run_dma_timing(g, 2u);
+    }
+
+    uint64_t prev_hb = (UINT64_MAX - prev < UR_GBA_CYCLES_PER_HBLANK ? UINT64_MAX : prev + UR_GBA_CYCLES_PER_HBLANK) / UR_GBA_CYCLES_PER_SCANLINE;
+    uint64_t next_hb = (UINT64_MAX - next < UR_GBA_CYCLES_PER_HBLANK ? UINT64_MAX : next + UR_GBA_CYCLES_PER_HBLANK) / UR_GBA_CYCLES_PER_SCANLINE;
+    if (next_hb > prev_hb && ur_gba_has_active_dma_timing(g, 2u)) {
+        uint64_t end_hb = prev_hb + UR_GBA_TOTAL_SCANLINES;
+        if (next_hb < end_hb) end_hb = next_hb;
+        for (uint64_t hb = prev_hb + 1ULL; hb <= end_hb; hb++) {
+            if (((hb - 1ULL) % UR_GBA_TOTAL_SCANLINES) < UR_GBA_VISIBLE_SCANLINES) {
+                ur_gba_run_dma_timing(g, 2u);
+                if (!ur_gba_has_active_dma_timing(g, 2u)) break;
+            }
         }
     }
-    if ((prev_line < 160u && new_line >= 160u) || crossed_frame) {
-        ur_gba_run_dma_timing(g, 1u);
+
+    if (vblanks_crossed > 0ULL) {
+        uint64_t n = (vblanks_crossed < 4ULL) ? vblanks_crossed : 4ULL;
+        for (uint64_t i = 0ULL; i < n; i++) {
+            ur_gba_run_dma_timing(g, 1u);
+        }
         if ((g->io[0x04] & 0x08u) != 0u) {
             g->io[0x202] |= 0x01u;
         }
     }
-    ur_gba_tick_timers(g, steps * UR_GBA_CYCLES_PER_STEP);
+
+    ur_gba_tick_timers(g, delta);
+}
+
+static inline void ur_gba_tick(UrGba *g, uint64_t steps) {
+    ur_gba_advance_cycles(g, steps * UR_GBA_CYCLES_PER_STEP);
 }
 
 static inline void ur_gba_write(UrGba *g, uint64_t pc, uint64_t addr, UrWidth w, uint64_t val) {
@@ -1523,12 +1567,11 @@ static inline void ur_gba_swi_bit_unpack(UrGba *g, uint64_t pc, uint64_t src, ui
 }
 
 static inline void ur_gba_trigger_vblank(UrGba *g) {
-    g->vblank_frames++;
-    g->vcount = 160u;
-    g->io[0x06] = 160u;
-    g->io[0x07] = 0u;
-    g->io[0x04] |= 0x01u;
-    ur_gba_run_dma_timing(g, 1u);
+    uint64_t pos = g->cycles % UR_GBA_CYCLES_PER_FRAME;
+    uint64_t delta = (pos < UR_GBA_VBLANK_START_CYCLE)
+        ? (UR_GBA_VBLANK_START_CYCLE - pos)
+        : (UR_GBA_CYCLES_PER_FRAME - pos + UR_GBA_VBLANK_START_CYCLE);
+    ur_gba_advance_cycles(g, delta);
     g->io[0x202] |= 0x01u;
 }
 

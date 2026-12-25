@@ -83,8 +83,12 @@ pub fn emit_c_project(
     let binary_stem = derive_binary_stem(target);
 
     let header_path = opts.out_dir.join("ur_aot_rt.h");
+    let clock_consts_c = ur_runtime::platform::gba_clock::generate_c11_gba_clock_constants();
     let mmio_table_c = ur_runtime::platform::gba_mmio::generate_c11_gba_mmio_table();
-    let header_src = UR_AOT_RT_H.replace("/* @@UR_GBA_MMIO_TABLE@@ */", &mmio_table_c);
+    let header_src = UR_AOT_RT_H
+        .replace("/* @@UR_GBA_CLOCK_CONSTANTS@@ */", &clock_consts_c)
+        .replace("/* @@UR_GBA_MMIO_TABLE@@ */", &mmio_table_c);
+    debug_assert!(!header_src.contains("@@UR_GBA_CLOCK_CONSTANTS@@"));
     debug_assert!(!header_src.contains("@@UR_GBA_MMIO_TABLE@@"));
     fs::write(&header_path, header_src)
         .map_err(|e| format!("failed to write {}: {e}", header_path.display()))?;

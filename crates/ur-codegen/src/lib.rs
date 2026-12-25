@@ -734,6 +734,10 @@ mod tests {
         let header_txt = fs::read_to_string(&res.header_path).expect("read ur_aot_rt.h");
         assert!(header_txt.contains("UR_GBA_MMIO_TABLE"));
         assert!(!header_txt.contains("@@UR_GBA_MMIO_TABLE@@"));
+        assert!(header_txt.contains("UR_GBA_CYCLES_PER_SCANLINE   1232ULL"));
+        assert!(header_txt.contains("UR_GBA_CYCLES_PER_FRAME      280896ULL"));
+        assert!(header_txt.contains("UR_GBA_TIMER_PRESCALERS"));
+        assert!(!header_txt.contains("@@UR_GBA_CLOCK_CONSTANTS@@"));
 
         let bin = res.binary_path.expect("native binary built");
         let diff = verify_aot_against_interpreter(&target, &bin, &cfg).expect("verify failed");

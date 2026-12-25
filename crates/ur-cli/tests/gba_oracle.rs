@@ -312,3 +312,84 @@ fn jsmolka_memory_gba_no_regression_baseline() {
         "jsmolka/gba-tests memory.gba regressed to test {i_r12} (baseline expects >= 50; t050 OAM byte store is known out-of-scope for PR #5)"
     );
 }
+
+#[test]
+fn mini_rom_timer_prescaler1_counts_280896_cycles_per_vcount_frame_across_all_backends() {
+    let rom = build_gba_mini_rom(
+        b"URCLKVCNT",
+        &[
+            0xE3A0_0301, // mov r0, #0x04000000
+            0xE280_0006, // add r0, r0, #6 (VCOUNT)
+            // wait until VCOUNT == 160
+            0xE1D0_10B0, // ldrh r1, [r0]
+            0xE351_00A0, // cmp r1, #160
+            0x1AFF_FFFC, // bne loop
+            // start cascaded 32-bit timer: TM0 (/1, en) + TM1 (cascade, en)
+            0xE3A0_2301, // mov r2, #0x04000000
+            0xE282_2C01, // add r2, r2, #0x100
+            0xE3A0_3502, // mov r3, #0x00800000
+            0xE582_3000, // str r3, [r2, #0] (TM0CNT_L=0, TM0CNT_H=0x0080)
+            0xE3A0_3721, // mov r3, #0x00840000
+            0xE582_3004, // str r3, [r2, #4] (TM1CNT_L=0, TM1CNT_H=0x0084)
+            // wait while VCOUNT >= 160
+            0xE1D0_10B0, // ldrh r1, [r0]
+            0xE351_00A0, // cmp r1, #160
+            0x2AFF_FFFC, // bcs loop
+            // wait while VCOUNT < 160
+            0xE1D0_10B0, // ldrh r1, [r0]
+            0xE351_00A0, // cmp r1, #160
+            0x3AFF_FFFC, // bcc loop
+            // stop TM0 and read 32-bit elapsed cycles into r6
+            0xE3A0_3000, // mov r3, #0
+            0xE1C2_30B2, // strh r3, [r2, #2] (TM0CNT_H=0)
+            0xE1D2_40B0, // ldrh r4, [r2, #0]
+            0xE1D2_50B4, // ldrh r5, [r2, #4]
+            0xE184_6805, // orr r6, r4, r5, lsl #16
+            0xEF00_0000, // swi 0x00 (SoftReset)
+            0xEAFF_FFFE, // b .
+        ],
+    );
+    let (interp, _jit) = verify_all_backends("clock_vcount_frame", rom, 60_000);
+    assert_eq!(interp.exit_code, Some(0));
+    let cycles = parse_reg_hex(&interp.final_regs, "r6");
+    let diff = (cycles as i64 - 280_896).abs();
+    assert!(
+        diff <= 1024,
+        "expected ~280896 cycles per VCOUNT frame (tol <= 1024), got {cycles} (diff={diff})"
+    );
+}
+
+#[test]
+fn mini_rom_timer_prescaler1_counts_280896_cycles_per_vblank_swi_frame_across_all_backends() {
+    let rom = build_gba_mini_rom(
+        b"URCLKSWI5",
+        &[
+            // start cascaded 32-bit timer: TM0 (/1, en) + TM1 (cascade, en)
+            0xE3A0_2301, // mov r2, #0x04000000
+            0xE282_2C01, // add r2, r2, #0x100
+            0xE3A0_3502, // mov r3, #0x00800000
+            0xE582_3000, // str r3, [r2, #0]
+            0xE3A0_3721, // mov r3, #0x00840000
+            0xE582_3004, // str r3, [r2, #4]
+            0xEF05_0000, // swi 0x050000 (VBlankIntrWait #1)
+            0xE1D2_40B0, // ldrh r4, [r2, #0]
+            0xE1D2_70B4, // ldrh r7, [r2, #4]
+            0xE184_4807, // orr r4, r4, r7, lsl #16
+            0xEF05_0000, // swi 0x050000 (VBlankIntrWait #2)
+            0xE1D2_50B0, // ldrh r5, [r2, #0]
+            0xE1D2_70B4, // ldrh r7, [r2, #4]
+            0xE185_5807, // orr r5, r5, r7, lsl #16
+            0xE045_6004, // sub r6, r5, r4
+            0xEF00_0000, // swi 0x00 (SoftReset)
+            0xEAFF_FFFE, // b .
+        ],
+    );
+    let (interp, _jit) = verify_all_backends("clock_swi_frame", rom, 1_000);
+    assert_eq!(interp.exit_code, Some(0));
+    let cycles = parse_reg_hex(&interp.final_regs, "r6");
+    let diff = (cycles as i64 - 280_896).abs();
+    assert!(
+        diff <= 1024,
+        "expected ~280896 cycles per SWI 0x05 frame (tol <= 1024), got {cycles} (diff={diff})"
+    );
+}

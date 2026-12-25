@@ -2,8 +2,8 @@ pub mod bundle;
 pub mod http;
 
 pub use bundle::{
-    build_diagnostic_bundle, build_review_bundle, build_suite_index, CheckStatus, DiagnosticCheck,
-    DiagnosticInput, ReviewBundle, SuiteEntrySummary,
+    build_diagnostic_bundle, build_review_bundle, build_suite_index, sanitize_shareable_path,
+    CheckStatus, DiagnosticCheck, DiagnosticInput, ReviewBundle, SuiteEntrySummary,
 };
 pub use http::request_local_ai_review;
 
@@ -67,6 +67,7 @@ mod tests {
             aot_diff: None,
             aot_error: None,
             framebuffer: fb.as_ref(),
+            shareable: false,
         });
         assert_eq!(b.overall_status, CheckStatus::Pass, "mode3 checks: {:?}", b.checks);
         assert!(b.json.get("framebuffer_ascii_24x8").and_then(|v| v.as_str()).is_some());
@@ -93,6 +94,7 @@ mod tests {
             aot_diff: None,
             aot_error: None,
             framebuffer: t_fb.as_ref(),
+            shareable: false,
         });
         assert_eq!(tb.overall_status, CheckStatus::Warn);
         assert!(tb.prompt_md.contains("UR_TEST_TRAP_1"));
@@ -113,6 +115,7 @@ mod tests {
             aot_diff: None,
             aot_error: None,
             framebuffer: p_fb.as_ref(),
+            shareable: false,
         });
         let jit_chk = pb.checks.iter().find(|c| c.name == "native_jit_parity").unwrap();
         assert_eq!(jit_chk.status, CheckStatus::Pass, "pkg jit parity detail: {}", jit_chk.detail);
@@ -138,6 +141,7 @@ mod tests {
             aot_diff: None,
             aot_error: None,
             framebuffer: None,
+            shareable: false,
         });
         assert_eq!(pe_b.overall_status, CheckStatus::Warn);
         assert!(pe_b.prompt_md.contains("PE/COFF"));
@@ -164,6 +168,7 @@ mod tests {
                 traps: 0,
                 fb_sha: interp.framebuffer.map(|f| f.sha256),
             }],
+            false,
         );
         assert!(idx_md.contains("demo_mode3/REPORT.md"));
         assert_eq!(idx_json.get("overall_status").and_then(|v| v.as_str()), Some("pass"));
@@ -216,6 +221,7 @@ mod tests {
                 aot_diff: None,
                 aot_error: None,
                 framebuffer: fb.as_ref(),
+                shareable: false,
             });
             let jit_chk = bundle
                 .checks
@@ -316,6 +322,7 @@ mod tests {
             aot_diff: None,
             aot_error: None,
             framebuffer: fb.as_ref(),
+            shareable: false,
         });
         let interp_chk = bundle.checks.iter().find(|c| c.name == "interpreter_runtime").unwrap();
         assert_eq!(interp_chk.status, CheckStatus::Warn, "active gaps must prevent PASS");
@@ -336,5 +343,112 @@ mod tests {
         let ign_arr = bundle.json.get("ignored_accesses").and_then(|v| v.as_array()).unwrap();
         assert!(hw_arr.len() >= 4);
         assert!(ign_arr.iter().any(|v| v.get("name").and_then(|x| x.as_str()).unwrap_or("").contains("AGBPrint")));
+    }
+
+    #[test]
+    fn report_starts_with_stop_analysis_and_p2_section10_and_honest_static_ir_cap() {
+        let mut rom = vec![0u8; 4096];
+        rom[0..4].copy_from_slice(&0xEA00_002Eu32.to_le_bytes());
+        rom[0xA0..0xAA].copy_from_slice(b"URTM3REPRT");
+        rom[0xAC..0xB0].copy_from_slice(b"URT5");
+        rom[0xB0..0xB2].copy_from_slice(b"UR");
+        rom[0xB2] = 0x96;
+        let mut chk: u8 = 0;
+        for &b in &rom[0xA0..0xBD] {
+            chk = chk.wrapping_sub(b);
+        }
+        rom[0xBD] = chk.wrapping_sub(0x19);
+        // 220 NOPs to exceed 200-instruction static IR cap, then TM3 disabled poll loop.
+        let mut off = 0xC0usize;
+        for _ in 0..220 {
+            rom[off..off + 4].copy_from_slice(&0xE1A0_0000u32.to_le_bytes());
+            off += 4;
+        }
+        for w in [
+            0xE3A0_0301u32, // mov r0, #0x04000000
+            0xE280_0C01,    // add r0, r0, #0x100
+            0xE280_000C,    // add r0, r0, #0x0C (TM3CNT_L)
+            0xE1D0_20B0,    // ldrh r2, [r0]
+            0xE352_0011,    // cmp r2, #0x11
+            0x9AFF_FFFC,    // bls loop
+        ] {
+            rom[off..off + 4].copy_from_slice(&w.to_le_bytes());
+            off += 4;
+        }
+        let target = load_bytes("mem://tm3_cap.gba", "tm3_cap.gba", "gba", rom).unwrap();
+        let ir = lift_target_cfg(&target, 200).unwrap();
+        assert!(ir.limit_reached, "expected static IR lifter to mark limit_reached");
+        let (interp, fb) = run_target(&target, &RunConfig { max_steps: 500, ..RunConfig::default() }).unwrap();
+        let bundle = build_diagnostic_bundle(&DiagnosticInput {
+            target: &target,
+            ir: Some(&ir),
+            interp_report: Some(&interp),
+            interp_error: None,
+            jit_report: None,
+            jit_error: None,
+            aot_result: None,
+            aot_diff: None,
+            aot_error: None,
+            framebuffer: fb.as_ref(),
+            shareable: false,
+        });
+        let ir_chk = bundle.checks.iter().find(|c| c.name == "static_ir_lifting").unwrap();
+        assert_eq!(ir_chk.status, CheckStatus::Warn, "capped IR lift must not claim PASS: {}", ir_chk.detail);
+        assert!(ir_chk.detail.contains("limit 200 reached"), "detail={}", ir_chk.detail);
+        assert!(!ir_chk.detail.contains("100%"), "capped IR lift must not say 100%: {}", ir_chk.detail);
+
+        let md = &bundle.prompt_md;
+        let pos0 = md.find("## 0. Why Is the Program Stopped?").expect("section 0 missing");
+        let pos1 = md.find("## 1. Diagnostic Scorecard").expect("section 1 missing");
+        assert!(pos0 < pos1, "section 0 must appear before scorecard");
+        assert!(md.contains("TM3CNT_L") && md.contains("TM3CNT_L > 0x11") && md.contains("zawieszenie"));
+
+        let s10 = md.split("## 10.").nth(1).expect("section 10 missing");
+        assert!(s10.contains("Why Is the Program Stopped?"));
+        assert!(s10.contains("one"));
+        assert!(s10.contains("fails before"));
+        assert!(s10.contains("what was NOT checked"));
+    }
+
+    #[test]
+    fn key_wait_mini_rom_report_says_waiting_input_and_jit_parity_pass() {
+        let mut rom = vec![0u8; 4096];
+        rom[0..4].copy_from_slice(&0xEA00_002Eu32.to_le_bytes());
+        rom[0xA0..0xA9].copy_from_slice(b"URKEYWAIT");
+        rom[0xAC..0xB0].copy_from_slice(b"URT6");
+        rom[0xB0..0xB2].copy_from_slice(b"UR");
+        rom[0xB2] = 0x96;
+        let mut chk: u8 = 0;
+        for &b in &rom[0xA0..0xBD] {
+            chk = chk.wrapping_sub(b);
+        }
+        rom[0xBD] = chk.wrapping_sub(0x19);
+        for (i, w) in [0xE3A0_0301u32, 0xE280_0E13, 0xE1D0_10B0, 0xE311_0001, 0x1AFF_FFFC]
+            .iter()
+            .enumerate()
+        {
+            let off = 0xC0 + i * 4;
+            rom[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let target = load_bytes("mem://key_wait_rep.gba", "key_wait_rep.gba", "gba", rom).unwrap();
+        let cfg = RunConfig { max_steps: 200, ..RunConfig::default() };
+        let (interp, fb) = run_target(&target, &cfg).unwrap();
+        let (jit, _) = run_target_jit(&target, &cfg).unwrap();
+        let bundle = build_diagnostic_bundle(&DiagnosticInput {
+            target: &target,
+            ir: None,
+            interp_report: Some(&interp),
+            interp_error: None,
+            jit_report: Some(&jit),
+            jit_error: None,
+            aot_result: None,
+            aot_diff: None,
+            aot_error: None,
+            framebuffer: fb.as_ref(),
+            shareable: false,
+        });
+        assert!(bundle.prompt_md.contains("czeka na wejście"));
+        let jit_chk = bundle.checks.iter().find(|c| c.name == "native_jit_parity").unwrap();
+        assert_eq!(jit_chk.status, CheckStatus::Pass);
     }
 }

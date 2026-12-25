@@ -28,6 +28,7 @@ pub fn lift_static_cfg(
     let mut queue = VecDeque::new();
     queue.push_back((entry_addr, false));
     let mut lifted_insns = 0usize;
+    let mut limit_reached = false;
 
     let reg_idx = |r: ur_ir::RegId| -> usize {
         match r {
@@ -37,8 +38,12 @@ pub fn lift_static_cfg(
     };
 
     while let Some((pc, thumb)) = queue.pop_front() {
-        if lifted_insns >= max_total_insns || !visited.insert((pc, thumb)) {
+        if !visited.insert((pc, thumb)) {
             continue;
+        }
+        if lifted_insns >= max_total_insns {
+            limit_reached = true;
+            break;
         }
         let budget = (max_total_insns - lifted_insns).min(64);
         let block = lift_block(arch, read_byte, pc, thumb, budget);
@@ -145,7 +150,13 @@ pub fn lift_static_cfg(
         blocks.insert(pc, block);
     }
 
-    IrProgram { arch, entry_addr, blocks }
+    IrProgram {
+        arch,
+        entry_addr,
+        blocks,
+        insn_limit: Some(max_total_insns),
+        limit_reached,
+    }
 }
 
 #[cfg(test)]

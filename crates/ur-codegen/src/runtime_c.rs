@@ -916,6 +916,7 @@ typedef struct {
     uint32_t dma_sad_cur[4];
     uint32_t dma_dad_cur[4];
     uint32_t frames_presented;
+    uint32_t vblank_frames;
     uint16_t vcount;
     uint64_t step_accum;
     bool enable_test_trap_mmio;
@@ -1205,8 +1206,11 @@ static inline void ur_gba_tick(UrGba *g, uint64_t steps) {
     uint64_t prev_accum = g->step_accum;
     uint16_t prev_line = g->vcount;
     g->step_accum += steps;
+    uint64_t prev_vb = (prev_accum + 4352ULL) / 14592ULL;
+    uint64_t new_vb = (g->step_accum + 4352ULL) / 14592ULL;
+    g->vblank_frames += (uint32_t)(new_vb - prev_vb);
     uint16_t new_line = (uint16_t)((g->step_accum / 64ULL) % 228ULL);
-    bool crossed_frame = (g->step_accum / (64ULL * 228ULL)) > (prev_accum / (64ULL * 228ULL));
+    bool crossed_frame = (g->step_accum / 14592ULL) > (prev_accum / 14592ULL);
     g->vcount = new_line;
     g->io[0x06] = (uint8_t)(new_line & 0xFFu);
     g->io[0x07] = (uint8_t)((new_line >> 8) & 0xFFu);
@@ -1507,6 +1511,7 @@ static inline void ur_gba_swi_bit_unpack(UrGba *g, uint64_t pc, uint64_t src, ui
 }
 
 static inline void ur_gba_trigger_vblank(UrGba *g) {
+    g->vblank_frames++;
     g->vcount = 160u;
     g->io[0x06] = 160u;
     g->io[0x07] = 0u;
@@ -2256,7 +2261,7 @@ typedef struct {
 
 static inline UrCliArgs ur_parse_args(int argc, char **argv) {
     UrCliArgs args;
-    args.max_steps = 2000000ULL;
+    args.max_steps = 20000000ULL;
     args.max_frames = 2u;
     args.out_fb = NULL;
     args.json = false;
@@ -2300,6 +2305,7 @@ static inline void ur_print_report_json(
     const char *abi,
     uint64_t steps,
     uint32_t frames,
+    uint32_t vblank_frames,
     const UrCpu *cpu,
     const char *ram_sha256,
     const uint8_t *stdout_buf,
@@ -2313,6 +2319,8 @@ static inline void ur_print_report_json(
     printf("  \"abi\": \"%s\",\n", abi);
     printf("  \"steps_executed\": %llu,\n", (unsigned long long)steps);
     printf("  \"frames_rendered\": %u,\n", frames);
+    printf("  \"vblank_frames\": %u,\n", vblank_frames);
+    printf("  \"vblank_intr_wait_calls\": %u,\n", frames);
     printf("  \"pc\": \"0x%llx\",\n", (unsigned long long)cpu->pc);
     printf("  \"ram_sha256\": \"%s\",\n", ram_sha256 ? ram_sha256 : "");
     if (cpu->has_exit_code) {

@@ -65,6 +65,43 @@ pub struct DiagnosticInput<'a> {
     pub aot_diff: Option<&'a DifferentialResult>,
     pub aot_error: Option<&'a str>,
     pub framebuffer: Option<&'a Framebuffer>,
+    pub shareable: bool,
+}
+
+pub fn sanitize_shareable_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((_, tail)) = trimmed.rsplit_once(['/', '\\']) {
+        if !tail.is_empty() {
+            return tail.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn sanitize_json_for_shareable(val: JsonValue) -> JsonValue {
+    match val {
+        JsonValue::Object(entries) => JsonValue::Object(
+            entries
+                .into_iter()
+                .map(|(k, v)| {
+                    let next_v = match (k.as_str(), v) {
+                        ("c_source_path" | "header_path" | "manifest_path" | "binary_path", JsonValue::String(_)) => {
+                            JsonValue::String("<omitted>".to_string())
+                        }
+                        ("source_path" | "path", JsonValue::String(s)) => {
+                            JsonValue::String(sanitize_shareable_path(&s))
+                        }
+                        (_, other) => sanitize_json_for_shareable(other),
+                    };
+                    (k, next_v)
+                })
+                .collect(),
+        ),
+        JsonValue::Array(items) => JsonValue::Array(
+            items.into_iter().map(sanitize_json_for_shareable).collect(),
+        ),
+        other => other,
+    }
 }
 
 pub struct ReviewBundle {
@@ -106,6 +143,7 @@ pub fn build_review_bundle(
         aot_diff: None,
         aot_error: None,
         framebuffer: None,
+        shareable: false,
     })
 }
 
@@ -188,12 +226,28 @@ pub fn build_diagnostic_bundle(input: &DiagnosticInput<'_>) -> ReviewBundle {
 
     let json = JsonValue::obj(vec![
         ("schema_version", JsonValue::String("unirecomp.diagnostic.v2".into())),
+        ("shareable", JsonValue::Bool(input.shareable)),
         ("overall_status", JsonValue::String(overall_status.as_lower().to_string())),
+        (
+            "stop_analysis",
+            input
+                .interp_report
+                .and_then(|r| r.stop_analysis.as_ref())
+                .map(|s| s.to_json())
+                .unwrap_or(JsonValue::Null),
+        ),
         (
             "scorecard",
             JsonValue::Array(checks.iter().map(|c| c.to_json()).collect()),
         ),
-        ("target", target.to_json()),
+        (
+            "target",
+            if input.shareable {
+                sanitize_json_for_shareable(target.to_json())
+            } else {
+                target.to_json()
+            },
+        ),
         (
             "static_ir_summary",
             match input.ir {
@@ -203,6 +257,13 @@ pub fn build_diagnostic_bundle(input: &DiagnosticInput<'_>) -> ReviewBundle {
                     ("guest_insns", JsonValue::Number(p.total_guest_insns() as f64)),
                     ("ir_ops", JsonValue::Number(p.total_ir_ops() as f64)),
                     ("unimplemented", JsonValue::Number(p.total_unimplemented() as f64)),
+                    (
+                        "insn_limit",
+                        p.insn_limit
+                            .map(|n| JsonValue::Number(n as f64))
+                            .unwrap_or(JsonValue::Null),
+                    ),
+                    ("limit_reached", JsonValue::Bool(p.limit_reached)),
                 ]),
                 None => JsonValue::Null,
             },
@@ -236,10 +297,11 @@ pub fn build_diagnostic_bundle(input: &DiagnosticInput<'_>) -> ReviewBundle {
         ),
         (
             "interpreter_report",
-            input
-                .interp_report
-                .map(|r| r.to_json())
-                .unwrap_or(JsonValue::Null),
+            match input.interp_report {
+                Some(r) if input.shareable => sanitize_json_for_shareable(r.to_json()),
+                Some(r) => r.to_json(),
+                None => JsonValue::Null,
+            },
         ),
         (
             "interpreter_error",
@@ -249,11 +311,18 @@ pub fn build_diagnostic_bundle(input: &DiagnosticInput<'_>) -> ReviewBundle {
                 .unwrap_or(JsonValue::Null),
         ),
         ("jit_parity", jit_parity_json),
-        ("aot_c11", aot_json),
+        (
+            "aot_c11",
+            if input.shareable {
+                sanitize_json_for_shareable(aot_json)
+            } else {
+                aot_json
+            },
+        ),
         ("framebuffer_grid_4x4", grid_json),
         (
             "framebuffer_ascii_24x8",
-            if ascii_24x8.is_empty() {
+            if input.shareable || ascii_24x8.is_empty() {
                 JsonValue::Null
             } else {
                 JsonValue::String(ascii_24x8.clone())
@@ -261,7 +330,11 @@ pub fn build_diagnostic_bundle(input: &DiagnosticInput<'_>) -> ReviewBundle {
         ),
         (
             "static_ir_preview",
-            input.ir.map(|p| p.to_json()).unwrap_or(JsonValue::Null),
+            if input.shareable {
+                JsonValue::Null
+            } else {
+                input.ir.map(|p| p.to_json()).unwrap_or(JsonValue::Null)
+            },
         ),
     ]);
 
@@ -291,12 +364,19 @@ pub fn build_suite_index(
     jit_status: &str,
     compilers: &[CompilerProbe],
     entries: &[SuiteEntrySummary],
+    shareable: bool,
 ) -> (String, JsonValue) {
     let mut md = String::new();
     let _ = writeln!(md, "# UniRecomp v{version} Diagnostic Build Pack\n");
+    if shareable {
+        let _ = writeln!(
+            md,
+            "> Shareable mode: user paths redacted; `aot/`, `lifted_ir.txt`, and framebuffer images omitted.\n"
+        );
+    }
     let _ = writeln!(
         md,
-        "This self-contained diagnostic pack is designed for direct review in a **local AI session** (or by a human engineer). Start here, then open any per-target `REPORT.md`, `diagnostic_bundle.json`, `lifted_ir.txt`, `framebuffer.bmp`, or `aot/recomp.c` linked below.\n"
+        "This self-contained diagnostic pack is designed for direct review in a **local AI session** (or by a human engineer). Start here, then open any per-target `REPORT.md` or `diagnostic_bundle.json` linked below.\n"
     );
 
     let _ = writeln!(md, "## Host Environment");
@@ -311,7 +391,12 @@ pub fn build_suite_index(
     } else {
         let _ = writeln!(md, "- **C11 Compilers ({}):**", compilers.len());
         for c in compilers {
-            let _ = writeln!(md, "  - `{}` `{}` ({})", c.kind.as_str(), c.path, c.source);
+            let p = if shareable {
+                sanitize_shareable_path(&c.path)
+            } else {
+                c.path.clone()
+            };
+            let _ = writeln!(md, "  - `{}` `{p}` ({})", c.kind.as_str(), c.source);
         }
     }
 
@@ -334,11 +419,13 @@ pub fn build_suite_index(
             format!("[REPORT.md]({})", e.report_rel_path),
             format!("[json]({})", e.bundle_rel_path),
         ];
-        if let Some(fb) = &e.fb_rel_path {
-            links.push(format!("[bmp]({fb})"));
-        }
-        if let Some(c) = &e.aot_c_rel_path {
-            links.push(format!("[recomp.c]({c})"));
+        if !shareable {
+            if let Some(fb) = &e.fb_rel_path {
+                links.push(format!("[bmp]({fb})"));
+            }
+            if let Some(c) = &e.aot_c_rel_path {
+                links.push(format!("[recomp.c]({c})"));
+            }
         }
         let _ = writeln!(
             md,
@@ -361,11 +448,19 @@ pub fn build_suite_index(
             ("bundle_path", JsonValue::String(e.bundle_rel_path.clone())),
             (
                 "fb_path",
-                e.fb_rel_path.clone().map(JsonValue::String).unwrap_or(JsonValue::Null),
+                if shareable {
+                    JsonValue::Null
+                } else {
+                    e.fb_rel_path.clone().map(JsonValue::String).unwrap_or(JsonValue::Null)
+                },
             ),
             (
                 "aot_c_path",
-                e.aot_c_rel_path.clone().map(JsonValue::String).unwrap_or(JsonValue::Null),
+                if shareable {
+                    JsonValue::Null
+                } else {
+                    e.aot_c_rel_path.clone().map(JsonValue::String).unwrap_or(JsonValue::Null)
+                },
             ),
             (
                 "steps",
@@ -387,24 +482,21 @@ pub fn build_suite_index(
     let _ = writeln!(md, "```text");
     let _ = writeln!(
         md,
-        "Read INDEX.md and each target's REPORT.md (plus lifted_ir.txt / aot/recomp.c as needed)."
+        "Read INDEX.md and each target's REPORT.md, starting at section '## 0. Why Is the Program Stopped?'."
     );
-    let _ = writeln!(
-        md,
-        "1. Verify multi-backend parity (Interpreter vs Native x86-64 JIT vs AOT C11, including final registers/flags)."
-    );
-    let _ = writeln!(
-        md,
-        "2. Inspect every ShimTrap and unsupported opcode (especially in demo_trap and demo_homebrew) and propose clean-room Rust fixes."
-    );
-    let _ = writeln!(
-        md,
-        "3. Check exercised MMIO/SWI/syscall logs, hot blocks, head/tail traces, and framebuffer ASCII/RGB grids for subtle bugs."
-    );
+    let _ = writeln!(md, "Follow the 7-step hypothesis-driven loop in section 10:");
+    let _ = writeln!(md, "1. Start from '## 0. Why Is the Program Stopped?'. Do not fix traps one by one in arbitrary order.");
+    let _ = writeln!(md, "2. State ONE hypothesis backed by evidence (address, register, value).");
+    let _ = writeln!(md, "3. Write a minimal test ROM that fails before the fix.");
+    let _ = writeln!(md, "4. Make the smallest clean-room change across all backends.");
+    let _ = writeln!(md, "5. Run tests, reference ROMs, and the target; report before and after.");
+    let _ = writeln!(md, "6. List explicitly what was NOT checked.");
+    let _ = writeln!(md, "7. If data is missing, ask for a specific additional trace instead of guessing.");
     let _ = writeln!(md, "```");
 
     let json = JsonValue::obj(vec![
         ("schema_version", JsonValue::String("unirecomp.diagnostic.suite.v1".into())),
+        ("shareable", JsonValue::Bool(shareable)),
         ("version", JsonValue::String(version.to_string())),
         ("os", JsonValue::String(os.to_string())),
         ("arch", JsonValue::String(arch.to_string())),
@@ -413,7 +505,18 @@ pub fn build_suite_index(
         ("jit_status", JsonValue::String(jit_status.to_string())),
         (
             "compilers",
-            JsonValue::Array(compilers.iter().map(|c| c.to_json()).collect()),
+            JsonValue::Array(
+                compilers
+                    .iter()
+                    .map(|c| {
+                        if shareable {
+                            sanitize_json_for_shareable(c.to_json())
+                        } else {
+                            c.to_json()
+                        }
+                    })
+                    .collect(),
+            ),
         ),
         ("targets", JsonValue::Array(json_entries)),
     ]);
@@ -529,20 +632,41 @@ fn evaluate_static_ir(
     } else {
         0
     };
-    let status = if unimpl == 0 && total > 0 {
-        CheckStatus::Pass
-    } else if total > 0 {
-        CheckStatus::Warn
+    let (status, detail) = if total == 0 {
+        (
+            CheckStatus::Fail,
+            "0 blocks, 0 instructions decoded".to_string(),
+        )
+    } else if prog.limit_reached {
+        (
+            CheckStatus::Warn,
+            format!(
+                "{} blocks, {decoded}/{total} insns inspected (limit {} reached; not full binary), {unimpl} unimplemented",
+                prog.blocks.len(),
+                prog.insn_limit.unwrap_or(total)
+            ),
+        )
+    } else if unimpl == 0 {
+        (
+            CheckStatus::Pass,
+            format!(
+                "{} blocks, {decoded}/{total} insns decoded ({pct}%), {unimpl} unimplemented",
+                prog.blocks.len()
+            ),
+        )
     } else {
-        CheckStatus::Fail
+        (
+            CheckStatus::Warn,
+            format!(
+                "{} blocks, {decoded}/{total} insns decoded ({pct}%), {unimpl} unimplemented",
+                prog.blocks.len()
+            ),
+        )
     };
     DiagnosticCheck {
         name: "static_ir_lifting".into(),
         status,
-        detail: format!(
-            "{} blocks, {decoded}/{total} insns decoded ({pct}%), {unimpl} unimplemented",
-            prog.blocks.len()
-        ),
+        detail,
     }
 }
 
@@ -583,9 +707,10 @@ fn evaluate_interpreter(
         name: "interpreter_runtime".into(),
         status,
         detail: format!(
-            "steps={} frames={} exit={:?} traps={} gaps={active_gaps} ({})",
+            "steps={} vblank_frames={} vblank_intr_wait={} exit={:?} traps={} gaps={active_gaps} ({})",
             r.steps_executed,
-            r.frames_rendered,
+            r.vblank_frames,
+            r.vblank_intr_wait_calls,
             r.exit_code,
             r.traps.len(),
             r.halt_reason
@@ -834,8 +959,83 @@ fn format_report_markdown(
     ascii: &str,
 ) -> String {
     let target = input.target;
+    let display_source = if input.shareable {
+        sanitize_shareable_path(&target.source_path)
+    } else {
+        target.source_path.clone()
+    };
     let mut md = String::new();
-    let _ = writeln!(md, "# UniRecomp Diagnostic Report — `{}` (`{}`)\n", target.source_path, overall.as_str());
+    let _ = writeln!(md, "# UniRecomp Diagnostic Report — `{display_source}` (`{}`)\n", overall.as_str());
+    if input.shareable {
+        let _ = writeln!(
+            md,
+            "> Shareable mode: user paths redacted; `aot/`, `lifted_ir.txt`, and framebuffer images omitted.\n"
+        );
+    }
+
+    // 0. Why Is the Program Stopped?
+    let _ = writeln!(md, "## 0. Why Is the Program Stopped?\n");
+    if let Some(sa) = input.interp_report.and_then(|r| r.stop_analysis.as_ref()) {
+        let _ = writeln!(
+            md,
+            "- **Category:** `{}` (**{}**)",
+            sa.category.as_str(),
+            sa.category.label_pl()
+        );
+        let _ = writeln!(md, "- **Summary:** {}", sa.summary);
+        if sa.loop_detected {
+            if let (Some(ls), Some(le)) = (sa.loop_start_pc, sa.loop_end_pc) {
+                let _ = writeln!(
+                    md,
+                    "- **Loop range:** `0x{ls:08x}..0x{le:08x}` ({} instructions)",
+                    sa.loop_insns.len()
+                );
+            }
+            if !sa.loop_insns.is_empty() {
+                let _ = writeln!(md, "\n```text");
+                for insn in &sa.loop_insns {
+                    let _ = writeln!(md, "0x{:08x}  {}", insn.pc, insn.disasm);
+                }
+                let _ = writeln!(md, "```");
+            }
+            if !sa.polled_reads.is_empty() {
+                let _ = writeln!(
+                    md,
+                    "\n| Addr | Register / Name | Reads | First -> Last | Changed? | Expected Source | Table Status |"
+                );
+                let _ = writeln!(md, "| --- | --- | ---: | --- | --- | --- | --- |");
+                for pr in &sa.polled_reads {
+                    let _ = writeln!(
+                        md,
+                        "| `0x{:08x}` | {} | {} | `0x{:x}` -> `0x{:x}` | `{}` | {} | `{}` ({}) |",
+                        pr.addr,
+                        pr.name,
+                        pr.count,
+                        pr.first_value,
+                        pr.last_value,
+                        pr.value_changed,
+                        pr.expected_source,
+                        pr.source_status,
+                        pr.source_note
+                    );
+                }
+            }
+            if let Some(cond) = &sa.exit_condition {
+                let _ = writeln!(md, "\n- **Inferred exit condition:** `{cond}`");
+            }
+            if let Some(src) = &sa.expected_source {
+                let st = sa.source_status.as_deref().unwrap_or("unknown");
+                let _ = writeln!(md, "- **Expected hardware source:** {src} (status: `{st}`)");
+            }
+        }
+    } else if let Some(err) = input.interp_error {
+        let _ = writeln!(md, "- **Category:** `unknown` (**nie wiadomo**)");
+        let _ = writeln!(md, "- **Summary:** Interpreter did not run: `{err}`.");
+    } else {
+        let _ = writeln!(md, "- **Category:** `unknown` (**nie wiadomo**)");
+        let _ = writeln!(md, "- **Summary:** Stop analysis unavailable.");
+    }
+    let _ = writeln!(md);
 
     // 1. Scorecard
     let _ = writeln!(md, "## 1. Diagnostic Scorecard\n");
@@ -847,7 +1047,7 @@ fn format_report_markdown(
 
     // 2. Target Anatomy
     let _ = writeln!(md, "\n## 2. Target & Container Anatomy");
-    let _ = writeln!(md, "- **Source:** `{}`", target.source_path);
+    let _ = writeln!(md, "- **Source:** `{display_source}`");
     let _ = writeln!(md, "- **Kind:** `{}` | **ABI hint:** `{}`", target.kind.as_str(), target.abi_hint.as_deref().unwrap_or("none"));
     let _ = writeln!(md, "- **Primary SHA-256:** `{}`", target.primary_sha256);
     if let Some(ep) = &target.entrypoint_vfs_path {
@@ -907,6 +1107,13 @@ fn format_report_markdown(
             ir.blocks.len(),
             ir.total_ir_ops()
         );
+        if ir.limit_reached {
+            let _ = writeln!(
+                md,
+                "- **Coverage note:** inspected first {} instructions only (**limit reached** — not full binary).",
+                ir.insn_limit.unwrap_or(total)
+            );
+        }
         if !unsupported.is_empty() {
             let _ = writeln!(md, "\n| Addr | Bytes | Reason |");
             let _ = writeln!(md, "| --- | --- | --- |");
@@ -921,6 +1128,15 @@ fn format_report_markdown(
     // 4. Multi-Backend Parity Matrix
     let _ = writeln!(md, "\n## 4. Multi-Backend Parity Matrix");
     if let Some(r) = input.interp_report {
+        let _ = writeln!(
+            md,
+            "\n- **Frame Counters (Interpreter):** `vblank_frames={}` | `vblank_intr_wait_calls={}` | `first_visible_frame={}`",
+            r.vblank_frames,
+            r.vblank_intr_wait_calls,
+            r.first_visible_frame
+                .map(|f| f.to_string())
+                .unwrap_or_else(|| "none".into())
+        );
         let _ = writeln!(md, "\n| Backend | Steps | Exit | Halt Reason | RAM SHA-256 | FB SHA-256 | Traps |");
         let _ = writeln!(md, "| --- | ---: | --- | --- | --- | --- | ---: |");
         let _ = writeln!(
@@ -1123,6 +1339,17 @@ fn format_report_markdown(
 
     // 9. Framebuffer Spatial Diagnostics
     let _ = writeln!(md, "\n## 9. Framebuffer Spatial Diagnostics");
+    if let Some(r) = input.interp_report {
+        let _ = writeln!(
+            md,
+            "- **VBlank frames:** `{}` | **VBlankIntrWait calls:** `{}` | **First visible frame:** `{}`",
+            r.vblank_frames,
+            r.vblank_intr_wait_calls,
+            r.first_visible_frame
+                .map(|f| f.to_string())
+                .unwrap_or_else(|| "none".into())
+        );
+    }
     if let Some(fb) = input.framebuffer {
         let _ = writeln!(
             md,
@@ -1133,7 +1360,7 @@ fn format_report_markdown(
             fb.unique_color_count(),
             fb.sha256_hex()
         );
-        if !ascii.is_empty() {
+        if !input.shareable && !ascii.is_empty() {
             let _ = writeln!(md, "\n**ASCII Luminance Preview (24x8):**\n```text\n{ascii}\n```");
         }
         if !grid.is_empty() {
@@ -1150,13 +1377,34 @@ fn format_report_markdown(
     } else {
         let _ = writeln!(md, "No framebuffer was presented by this target.");
     }
+    if let Some(r) = input.interp_report {
+        if !r.frame_checkpoints.is_empty() {
+            let _ = writeln!(md, "\n**Frame Checkpoints:**\n| VBlank Frame | Step | Non-black | Unique colors | First Visible | SHA-256 |");
+            let _ = writeln!(md, "| ---: | ---: | ---: | ---: | --- | --- |");
+            for cp in &r.frame_checkpoints {
+                let sha_short = if cp.sha256.len() > 12 {
+                    &cp.sha256[..12]
+                } else {
+                    &cp.sha256
+                };
+                let _ = writeln!(
+                    md,
+                    "| {} | {} | {} | {} | `{}` | `{sha_short}...` |",
+                    cp.vblank_frame, cp.step, cp.non_black_pixels, cp.unique_colors, cp.is_first_visible
+                );
+            }
+        }
+    }
 
-    // 10. Local AI Session Tasks
+    // 10. Hypothesis-Driven Loop Protocol (P2)
     let _ = writeln!(md, "\n## 10. Diagnostic Review Tasks (Local AI Session)");
-    let _ = writeln!(md, "1. Verify that container detection, ABI selection, and static UniIR lifting match the guest target (inspect sibling `lifted_ir.txt` if present).");
-    let _ = writeln!(md, "2. Check multi-backend parity (Interpreter vs Native x86-64 JIT vs AOT C11) and flag any register/flag/SHA-256 drift.");
-    let _ = writeln!(md, "3. For each trap or unsupported opcode above, write a clean-room Rust fix for `ur-runtime` or `ur-lifter`.");
-    let _ = writeln!(md, "4. Review the exercised shims, hot blocks, tail trace, and ASCII/4x4 RGB framebuffer summary for subtle edge cases.");
+    let _ = writeln!(md, "1. Start from `## 0. Why Is the Program Stopped?`. Do not fix traps one by one in arbitrary order.");
+    let _ = writeln!(md, "2. State **one** hypothesis backed by concrete evidence from this report (address, register, value).");
+    let _ = writeln!(md, "3. Write a minimal test ROM that **fails before the fix**.");
+    let _ = writeln!(md, "4. Implement the smallest clean-room fix across all backends (Interpreter, JIT, AOT C11).");
+    let _ = writeln!(md, "5. Run unit/integration tests, reference test ROMs, and the target program; report **before and after** results.");
+    let _ = writeln!(md, "6. List explicitly **what was NOT checked**. Never claim \"full compliance\" when only demos were tested.");
+    let _ = writeln!(md, "7. If data is missing, ask for a specific additional trace instead of guessing.");
 
     md
 }

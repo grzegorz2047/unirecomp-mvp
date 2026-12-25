@@ -3,6 +3,7 @@
 use crate::cpu::{sign_extend, CpuState};
 use crate::platform::gba::{gba_step_irq_hook, GbaPlatform, ROM_BASE};
 use crate::platform::posix_orbis::{AbiMode, PosixOrbisPlatform, INITIAL_RSP};
+use crate::stop_analysis::{analyze_elf_stop, analyze_gba_stop, StopAnalysis, TailRead};
 use crate::trap::{HardwareGap, PlatformEvent, ShimTrap, TrapKind};
 use std::collections::{BTreeMap, VecDeque};
 use ur_core::formats::detect::{LoadedTarget, TargetKind};
@@ -19,17 +20,19 @@ pub struct RunConfig {
     pub trace_limit: usize,
     pub abi_override: Option<String>,
     pub enable_test_trap_mmio: bool,
+    pub capture_frame_snapshots: bool,
 }
 
 impl Default for RunConfig {
     fn default() -> Self {
         Self {
-            max_steps: 2_000_000,
+            max_steps: 20_000_000,
             max_frames: 2,
             strict: false,
             trace_limit: 40,
             abi_override: None,
             enable_test_trap_mmio: false,
+            capture_frame_snapshots: false,
         }
     }
 }
@@ -51,6 +54,36 @@ pub struct FramebufferSummary {
 }
 
 #[derive(Debug, Clone)]
+pub struct FrameCheckpoint {
+    pub vblank_frame: u32,
+    pub step: u64,
+    pub sha256: String,
+    pub non_black_pixels: usize,
+    pub unique_colors: usize,
+    pub is_first_visible: bool,
+}
+
+impl FrameCheckpoint {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("vblank_frame", JsonValue::Number(self.vblank_frame as f64)),
+            ("step", JsonValue::Number(self.step as f64)),
+            ("sha256", JsonValue::String(self.sha256.clone())),
+            ("non_black_pixels", JsonValue::Number(self.non_black_pixels as f64)),
+            ("unique_colors", JsonValue::Number(self.unique_colors as f64)),
+            ("is_first_visible", JsonValue::Bool(self.is_first_visible)),
+        ])
+    }
+}
+
+pub struct DiagnosticRunOutput {
+    pub report: RunReport,
+    pub framebuffer: Option<Framebuffer>,
+    pub frame_snapshots: Vec<(FrameCheckpoint, Framebuffer)>,
+    pub trace_program: IrProgram,
+}
+
+#[derive(Debug, Clone)]
 pub struct RunReport {
     pub target_kind: String,
     pub source_path: String,
@@ -58,6 +91,11 @@ pub struct RunReport {
     pub abi: String,
     pub steps_executed: u64,
     pub frames_rendered: u32,
+    pub vblank_frames: u32,
+    pub vblank_intr_wait_calls: u32,
+    pub first_visible_frame: Option<u32>,
+    pub frame_checkpoints: Vec<FrameCheckpoint>,
+    pub stop_analysis: Option<StopAnalysis>,
     pub blocks_lifted: usize,
     pub unimplemented_ops: usize,
     pub exit_code: Option<i64>,
@@ -120,6 +158,8 @@ impl RunReport {
         let events_json = JsonValue::Array(self.events.iter().map(|e| e.to_json()).collect());
         let gaps_json = JsonValue::Array(self.gaps.iter().map(|g| g.to_json()).collect());
         let traps_json = JsonValue::Array(self.traps.iter().map(|t| t.to_json()).collect());
+        let checkpoints_json =
+            JsonValue::Array(self.frame_checkpoints.iter().map(|c| c.to_json()).collect());
 
         JsonValue::obj(vec![
             ("target_kind", JsonValue::String(self.target_kind.clone())),
@@ -128,6 +168,22 @@ impl RunReport {
             ("abi", JsonValue::String(self.abi.clone())),
             ("steps_executed", JsonValue::Number(self.steps_executed as f64)),
             ("frames_rendered", JsonValue::Number(self.frames_rendered as f64)),
+            ("vblank_frames", JsonValue::Number(self.vblank_frames as f64)),
+            ("vblank_intr_wait_calls", JsonValue::Number(self.vblank_intr_wait_calls as f64)),
+            (
+                "first_visible_frame",
+                self.first_visible_frame
+                    .map(|f| JsonValue::Number(f as f64))
+                    .unwrap_or(JsonValue::Null),
+            ),
+            ("frame_checkpoints", checkpoints_json),
+            (
+                "stop_analysis",
+                self.stop_analysis
+                    .as_ref()
+                    .map(|s| s.to_json())
+                    .unwrap_or(JsonValue::Null),
+            ),
             ("blocks_lifted", JsonValue::Number(self.blocks_lifted as f64)),
             ("unimplemented_ops", JsonValue::Number(self.unimplemented_ops as f64)),
             (
@@ -177,13 +233,21 @@ pub fn run_target(
     target: &LoadedTarget,
     cfg: &RunConfig,
 ) -> Result<(RunReport, Option<Framebuffer>), String> {
-    run_target_with_trace(target, cfg).map(|(report, fb, _)| (report, fb))
+    run_target_diagnostic(target, cfg).map(|out| (out.report, out.framebuffer))
 }
 
 pub fn run_target_with_trace(
     target: &LoadedTarget,
     cfg: &RunConfig,
 ) -> Result<(RunReport, Option<Framebuffer>, IrProgram), String> {
+    run_target_diagnostic(target, cfg)
+        .map(|out| (out.report, out.framebuffer, out.trace_program))
+}
+
+pub fn run_target_diagnostic(
+    target: &LoadedTarget,
+    cfg: &RunConfig,
+) -> Result<DiagnosticRunOutput, String> {
     let ep_bytes = target
         .entrypoint_bytes()
         .ok_or_else(|| "target has no executable entrypoint bytes".to_string())?;
@@ -257,7 +321,25 @@ fn top_hot_blocks(hits: &BTreeMap<u64, u64>, limit: usize) -> Vec<(u64, u64)> {
     v
 }
 
-fn run_gba(target: &LoadedTarget, rom: Vec<u8>, cfg: &RunConfig) -> (RunReport, Option<Framebuffer>, IrProgram) {
+fn is_visible_fb(fb: &Framebuffer, dispcnt: u16) -> bool {
+    let forced_blank = (dispcnt & 0x0080) != 0;
+    fb.non_black_pixel_count() > 0 && !(forced_blank && fb.unique_color_count() == 1)
+}
+
+fn is_frame_milestone(vb: u32) -> bool {
+    matches!(vb, 1 | 2 | 5 | 15 | 30 | 60 | 120 | 240 | 480 | 960 | 1920)
+}
+
+fn reconstruct_tail_reads(buf: &[TailRead; 128], pos: usize, len: usize) -> Vec<TailRead> {
+    let mut out = Vec::with_capacity(len);
+    let start = if len < buf.len() { 0 } else { pos };
+    for i in 0..len {
+        out.push(buf[(start + i) % buf.len()]);
+    }
+    out
+}
+
+fn run_gba(target: &LoadedTarget, rom: Vec<u8>, cfg: &RunConfig) -> DiagnosticRunOutput {
     let mut gba = GbaPlatform::new_with_test_traps(rom, cfg.enable_test_trap_mmio);
     let mut cpu = CpuState::new(Arch::Arm7Tdmi, ROM_BASE);
     cpu.gpr[13] = 0x0300_7F00; // Standard GBA user stack in IWRAM
@@ -265,10 +347,16 @@ fn run_gba(target: &LoadedTarget, rom: Vec<u8>, cfg: &RunConfig) -> (RunReport, 
     let mut cache: BTreeMap<(u64, bool), IrBlock> = BTreeMap::new();
     let mut block_hits: BTreeMap<u64, u64> = BTreeMap::new();
     let mut trace = Vec::new();
-    let tail_cap = cfg.trace_limit.max(25);
+    let tail_cap = cfg.trace_limit.max(64);
     let mut tail_trace: VecDeque<TraceEntry> = VecDeque::with_capacity(tail_cap);
+    let mut tail_reads = [TailRead::default(); 128];
+    let mut tr_pos = 0usize;
+    let mut tr_len = 0usize;
     let mut steps = 0u64;
     let mut unimpl_ops = 0usize;
+    let mut last_sampled_vb = 0u32;
+    let mut first_visible_frame: Option<u32> = None;
+    let mut snapshots: Vec<(FrameCheckpoint, Framebuffer)> = Vec::new();
 
     while !cpu.halted && steps < cfg.max_steps {
         gba_step_irq_hook(&mut gba, &mut cpu);
@@ -297,8 +385,59 @@ fn run_gba(target: &LoadedTarget, rom: Vec<u8>, cfg: &RunConfig) -> (RunReport, 
             &mut trace,
             &mut tail_trace,
             tail_cap,
+            &mut tail_reads,
+            &mut tr_pos,
+            &mut tr_len,
         );
         gba.tick(steps - steps_before);
+
+        if cfg.capture_frame_snapshots && gba.vblank_frames > last_sampled_vb {
+            let vb = gba.vblank_frames;
+            last_sampled_vb = vb;
+            let milestone = is_frame_milestone(vb);
+            if (first_visible_frame.is_none() && gba.ppu_dirty) || milestone {
+                let snap_fb = gba.render_framebuffer();
+                gba.ppu_dirty = false;
+                let dispcnt = u16::from_le_bytes([gba.io[0], gba.io[1]]);
+                let vis = is_visible_fb(&snap_fb, dispcnt);
+                let sha = snap_fb.sha256_hex();
+                let nb = snap_fb.non_black_pixel_count();
+                let uc = snap_fb.unique_color_count();
+                if first_visible_frame.is_none() && vis {
+                    first_visible_frame = Some(vb);
+                    snapshots.push((
+                        FrameCheckpoint {
+                            vblank_frame: vb,
+                            step: steps,
+                            sha256: sha,
+                            non_black_pixels: nb,
+                            unique_colors: uc,
+                            is_first_visible: true,
+                        },
+                        snap_fb,
+                    ));
+                } else if milestone && snapshots.len() < 6 {
+                    let prev_diff = snapshots
+                        .last()
+                        .map(|(c, _)| c.sha256 != sha)
+                        .unwrap_or(true);
+                    if prev_diff {
+                        snapshots.push((
+                            FrameCheckpoint {
+                                vblank_frame: vb,
+                                step: steps,
+                                sha256: sha,
+                                non_black_pixels: nb,
+                                unique_colors: uc,
+                                is_first_visible: false,
+                            },
+                            snap_fb,
+                        ));
+                    }
+                }
+            }
+        }
+
         if cfg.strict && gba.traps.len() > trap_before {
             cpu.halted = true;
             cpu.halt_reason = Some("strict mode aborted on shim trap".into());
@@ -306,12 +445,41 @@ fn run_gba(target: &LoadedTarget, rom: Vec<u8>, cfg: &RunConfig) -> (RunReport, 
     }
 
     let fb = gba.render_framebuffer();
+    let final_sha = fb.sha256_hex();
+    let final_nb = fb.non_black_pixel_count();
+    let final_uc = fb.unique_color_count();
+    let dispcnt = u16::from_le_bytes([gba.io[0], gba.io[1]]);
+    let mut final_marked_first = false;
+    if first_visible_frame.is_none() && is_visible_fb(&fb, dispcnt) {
+        first_visible_frame = Some(gba.vblank_frames);
+        final_marked_first = true;
+    }
+    if cfg.capture_frame_snapshots
+        && snapshots.len() < 7
+        && snapshots
+            .last()
+            .map(|(c, _)| c.sha256 != final_sha)
+            .unwrap_or(true)
+    {
+        snapshots.push((
+            FrameCheckpoint {
+                vblank_frame: gba.vblank_frames,
+                step: steps,
+                sha256: final_sha.clone(),
+                non_black_pixels: final_nb,
+                unique_colors: final_uc,
+                is_first_visible: final_marked_first,
+            },
+            fb.clone(),
+        ));
+    }
+
     let fb_sum = Some(FramebufferSummary {
         width: fb.width,
         height: fb.height,
-        sha256: fb.sha256_hex(),
-        non_black_pixels: fb.non_black_pixel_count(),
-        unique_colors: fb.unique_color_count(),
+        sha256: final_sha,
+        non_black_pixels: final_nb,
+        unique_colors: final_uc,
     });
     let halt_reason = cpu
         .halt_reason
@@ -323,9 +491,27 @@ fn run_gba(target: &LoadedTarget, rom: Vec<u8>, cfg: &RunConfig) -> (RunReport, 
         arch: Arch::Arm7Tdmi,
         entry_addr: ROM_BASE,
         blocks: cache.into_iter().map(|((pc, _), blk)| (pc, blk)).collect(),
+        insn_limit: None,
+        limit_reached: false,
     };
     let tail_vec: Vec<TraceEntry> = tail_trace.into_iter().collect();
+    let tr_vec = reconstruct_tail_reads(&tail_reads, tr_pos, tr_len);
+    let io_stats = gba.active_io_read_stats();
+    let timer_mask = gba.timer_enabled_mask();
+    let irq_summary = gba.irq_status_summary();
+    let stop_analysis = analyze_gba_stop(
+        &halt_reason,
+        cpu.exit_code,
+        steps,
+        gba.vblank_frames,
+        &tail_vec,
+        &tr_vec,
+        &io_stats,
+        timer_mask,
+        irq_summary,
+    );
     let gaps = gba.finalize_gaps(&tail_vec);
+    let frame_checkpoints = snapshots.iter().map(|(c, _)| c.clone()).collect();
 
     let report = RunReport {
         target_kind: target.kind.as_str().to_string(),
@@ -334,6 +520,11 @@ fn run_gba(target: &LoadedTarget, rom: Vec<u8>, cfg: &RunConfig) -> (RunReport, 
         abi: "gba-arm7tdmi".to_string(),
         steps_executed: steps,
         frames_rendered: gba.frames_presented,
+        vblank_frames: gba.vblank_frames,
+        vblank_intr_wait_calls: gba.frames_presented,
+        first_visible_frame,
+        frame_checkpoints,
+        stop_analysis: Some(stop_analysis),
         blocks_lifted,
         unimplemented_ops: unimpl_ops,
         exit_code: cpu.exit_code,
@@ -349,7 +540,12 @@ fn run_gba(target: &LoadedTarget, rom: Vec<u8>, cfg: &RunConfig) -> (RunReport, 
         gaps,
         traps: gba.traps,
     };
-    (report, Some(fb), trace_prog)
+    DiagnosticRunOutput {
+        report,
+        framebuffer: Some(fb),
+        frame_snapshots: snapshots,
+        trace_program: trace_prog,
+    }
 }
 
 fn run_elf(
@@ -358,7 +554,7 @@ fn run_elf(
     bytes: &[u8],
     abi: AbiMode,
     cfg: &RunConfig,
-) -> (RunReport, Option<Framebuffer>, IrProgram) {
+) -> DiagnosticRunOutput {
     let mut plat = PosixOrbisPlatform::new(elf, bytes, abi);
     let mut cpu = CpuState::new(Arch::X86_64, elf.entry_addr);
     cpu.gpr[4] = INITIAL_RSP; // RSP
@@ -366,8 +562,11 @@ fn run_elf(
     let mut cache: BTreeMap<(u64, bool), IrBlock> = BTreeMap::new();
     let mut block_hits: BTreeMap<u64, u64> = BTreeMap::new();
     let mut trace = Vec::new();
-    let tail_cap = cfg.trace_limit.max(25);
+    let tail_cap = cfg.trace_limit.max(64);
     let mut tail_trace: VecDeque<TraceEntry> = VecDeque::with_capacity(tail_cap);
+    let mut tail_reads = [TailRead::default(); 128];
+    let mut tr_pos = 0usize;
+    let mut tr_len = 0usize;
     let mut steps = 0u64;
     let mut unimpl_ops = 0usize;
 
@@ -393,6 +592,9 @@ fn run_elf(
             &mut trace,
             &mut tail_trace,
             tail_cap,
+            &mut tail_reads,
+            &mut tr_pos,
+            &mut tr_len,
         );
         if cfg.strict && plat.traps.len() > trap_before {
             cpu.halted = true;
@@ -408,6 +610,7 @@ fn run_elf(
         unique_colors: fb.unique_color_count(),
     });
     let frames_rendered = if plat.framebuffer.is_some() { 1 } else { 0 };
+    let first_visible_frame = fb_sum.as_ref().and_then(|s| if s.non_black_pixels > 0 { Some(1) } else { None });
     let halt_reason = cpu
         .halt_reason
         .clone()
@@ -418,7 +621,11 @@ fn run_elf(
         arch: Arch::X86_64,
         entry_addr: elf.entry_addr,
         blocks: cache.into_iter().map(|((pc, _), blk)| (pc, blk)).collect(),
+        insn_limit: None,
+        limit_reached: false,
     };
+    let tail_vec: Vec<TraceEntry> = tail_trace.into_iter().collect();
+    let stop_analysis = analyze_elf_stop(&halt_reason, cpu.exit_code, steps, &tail_vec);
 
     let report = RunReport {
         target_kind: target.kind.as_str().to_string(),
@@ -427,6 +634,11 @@ fn run_elf(
         abi: abi.as_str().to_string(),
         steps_executed: steps,
         frames_rendered,
+        vblank_frames: 0,
+        vblank_intr_wait_calls: 0,
+        first_visible_frame,
+        frame_checkpoints: Vec::new(),
+        stop_analysis: Some(stop_analysis),
         blocks_lifted,
         unimplemented_ops: unimpl_ops,
         exit_code: cpu.exit_code,
@@ -436,13 +648,18 @@ fn run_elf(
         ram_sha256: plat.ram_sha256_hex(),
         framebuffer: fb_sum,
         trace,
-        tail_trace: tail_trace.into_iter().collect(),
+        tail_trace: tail_vec,
         hot_blocks: top_hot_blocks(&block_hits, 8),
         events: plat.events.into_values().collect(),
         gaps: Vec::new(),
         traps: plat.traps,
     };
-    (report, plat.framebuffer, trace_prog)
+    DiagnosticRunOutput {
+        report,
+        framebuffer: plat.framebuffer,
+        frame_snapshots: Vec::new(),
+        trace_program: trace_prog,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -456,6 +673,9 @@ fn execute_block(
     trace: &mut Vec<TraceEntry>,
     tail_trace: &mut VecDeque<TraceEntry>,
     tail_cap: usize,
+    tail_reads: &mut [TailRead; 128],
+    tr_pos: &mut usize,
+    tr_len: &mut usize,
 ) {
     let mut jumped = false;
     let mut hit_step_limit = false;
@@ -516,6 +736,17 @@ fn execute_block(
                 IrOp::Load { dst, addr, width, signed } => {
                     let a = cpu.read_reg(*addr);
                     let raw = bus.read_mem(gi.addr, a, *width);
+                    tail_reads[*tr_pos] = TailRead {
+                        step: *steps,
+                        pc: gi.addr,
+                        addr: a,
+                        width: Some(*width),
+                        value: raw,
+                    };
+                    *tr_pos = (*tr_pos + 1) % tail_reads.len();
+                    if *tr_len < tail_reads.len() {
+                        *tr_len += 1;
+                    }
                     let val = if *signed {
                         sign_extend(raw, *width) as u64
                     } else {

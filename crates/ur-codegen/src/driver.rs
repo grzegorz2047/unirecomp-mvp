@@ -192,11 +192,13 @@ pub fn merge_ir_programs(
 ) -> IrProgram {
     let mut blocks = trace_prog.blocks;
     let mut total_insns: usize = blocks.values().map(|b| b.guest_insns.len()).sum();
+    let mut truncated = false;
     for (pc, blk) in static_prog.blocks {
         if blocks.contains_key(&pc) {
             continue;
         }
         if total_insns >= max_insns {
+            truncated = true;
             break;
         }
         total_insns += blk.guest_insns.len();
@@ -206,6 +208,8 @@ pub fn merge_ir_programs(
         arch: static_prog.arch,
         entry_addr: static_prog.entry_addr,
         blocks,
+        insn_limit: Some(max_insns),
+        limit_reached: truncated || static_prog.limit_reached,
     }
 }
 

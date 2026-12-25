@@ -87,6 +87,19 @@ fn apply_bldy(c: u16, layer_bit: u16, bldcnt: u16, evy: u16) -> u16 {
     (r & 0x1F) | ((g & 0x1F) << 5) | ((b & 0x1F) << 10)
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct IoReadStat {
+    pub addr: u64,
+    pub count: u64,
+    pub first_value: u64,
+    pub last_value: u64,
+    pub min_value: u64,
+    pub max_value: u64,
+    pub changed: bool,
+    pub first_pc: u64,
+    pub last_pc: u64,
+}
+
 pub struct GbaPlatform {
     pub ewram: Vec<u8>,
     pub iwram: Vec<u8>,
@@ -106,12 +119,15 @@ pub struct GbaPlatform {
     pub dma_sad_cur: [u32; 4],
     pub dma_dad_cur: [u32; 4],
     pub frames_presented: u32,
+    pub vblank_frames: u32,
+    pub ppu_dirty: bool,
     pub vcount: u16,
     pub step_accum: u64,
     pub enable_test_trap_mmio: bool,
     pub traps: Vec<ShimTrap>,
     pub events: BTreeMap<(String, u64), PlatformEvent>,
     pub gaps: BTreeMap<(MmioStatus, String, u64), HardwareGap>,
+    io_read_stats: Vec<IoReadStat>,
 }
 
 impl GbaPlatform {
@@ -146,13 +162,42 @@ impl GbaPlatform {
             dma_sad_cur: [0; 4],
             dma_dad_cur: [0; 4],
             frames_presented: 0,
+            vblank_frames: 0,
+            ppu_dirty: false,
             vcount: 0,
             step_accum: 0,
             enable_test_trap_mmio,
             traps: Vec::new(),
             events: BTreeMap::new(),
             gaps: BTreeMap::new(),
+            io_read_stats: vec![IoReadStat::default(); 0x400],
         }
+    }
+
+    pub fn active_io_read_stats(&self) -> Vec<IoReadStat> {
+        self.io_read_stats
+            .iter()
+            .filter(|s| s.count > 0)
+            .cloned()
+            .collect()
+    }
+
+    pub fn timer_enabled_mask(&self) -> u8 {
+        let mut mask = 0u8;
+        for ch in 0..4usize {
+            if (self.timer_ctrl[ch] & 0x80) != 0 {
+                mask |= 1u8 << ch;
+            }
+        }
+        mask
+    }
+
+    pub fn irq_status_summary(&self) -> (bool, u16, u16, bool) {
+        let ime = (self.io[0x208] & 0x01) != 0;
+        let ie = u16::from_le_bytes([self.io[0x200], self.io[0x201]]);
+        let if_flags = u16::from_le_bytes([self.io[0x202], self.io[0x203]]);
+        let has_vec = self.read_u32_pure(0x0300_7FFC) != 0;
+        (ime, ie, if_flags, has_vec)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -318,8 +363,13 @@ impl GbaPlatform {
         let prev_accum = self.step_accum;
         let prev_line = self.vcount;
         self.step_accum = self.step_accum.wrapping_add(steps);
+        const STEPS_PER_FRAME: u64 = 64 * 228;
+        const VBLANK_OFFSET: u64 = 64 * (228 - 160);
+        let prev_vb = prev_accum.saturating_add(VBLANK_OFFSET) / STEPS_PER_FRAME;
+        let new_vb = self.step_accum.saturating_add(VBLANK_OFFSET) / STEPS_PER_FRAME;
+        self.vblank_frames = self.vblank_frames.saturating_add(new_vb.saturating_sub(prev_vb) as u32);
         let new_line = ((self.step_accum / 64) % 228) as u16;
-        let crossed_frame = (self.step_accum / (64 * 228)) > (prev_accum / (64 * 228));
+        let crossed_frame = (self.step_accum / STEPS_PER_FRAME) > (prev_accum / STEPS_PER_FRAME);
         self.vcount = new_line;
         self.io[0x06] = (new_line & 0xFF) as u8;
         self.io[0x07] = ((new_line >> 8) & 0xFF) as u8;
@@ -607,6 +657,31 @@ impl GbaPlatform {
             }
         }
         if is_io {
+            let st = &mut self.io_read_stats[(a - IO_BASE) as usize];
+            if st.count == 0 {
+                st.addr = a;
+                st.count = 1;
+                st.first_value = val;
+                st.last_value = val;
+                st.min_value = val;
+                st.max_value = val;
+                st.changed = false;
+                st.first_pc = guest_pc;
+                st.last_pc = guest_pc;
+            } else {
+                st.count = st.count.saturating_add(1);
+                st.last_value = val;
+                if val < st.min_value {
+                    st.min_value = val;
+                }
+                if val > st.max_value {
+                    st.max_value = val;
+                }
+                if val != st.first_value {
+                    st.changed = true;
+                }
+                st.last_pc = guest_pc;
+            }
             if self.enable_test_trap_mmio && is_test_trap_mmio(a) {
                 let hint = test_trap_mmio_hint(a).unwrap_or("UR_TEST_TRAP");
                 self.record_mmio_trap_custom(guest_pc, a, "read", None, hint);
@@ -702,6 +777,9 @@ impl GbaPlatform {
 
         if (IO_BASE..IO_BASE + 0x400).contains(&a) {
             let off = (a - IO_BASE) as usize;
+            if off <= 0x55 {
+                self.ppu_dirty = true;
+            }
             let raw_val = val & width.mask();
             match width {
                 Width::W32 => {
@@ -868,14 +946,17 @@ impl GbaPlatform {
             } else if (IWRAM_BASE..0x0400_0000).contains(&ea) {
                 self.iwram[((ea - IWRAM_BASE) & 0x7FFF) as usize] = b;
             } else if (PAL_BASE..0x0600_0000).contains(&ea) {
+                self.ppu_dirty = true;
                 self.pal[((ea - PAL_BASE) & 0x3FF) as usize] = b;
             } else if (VRAM_BASE..0x0700_0000).contains(&ea) {
+                self.ppu_dirty = true;
                 let mut off = ((ea - VRAM_BASE) & 0x1FFFF) as usize;
                 if off >= 0x18000 {
                     off -= 0x8000;
                 }
                 self.vram[off] = b;
             } else if (OAM_BASE..0x0800_0000).contains(&ea) {
+                self.ppu_dirty = true;
                 self.oam[((ea - OAM_BASE) & 0x3FF) as usize] = b;
             } else if (SRAM_BASE..0x0E02_0000).contains(&ea) {
                 self.flash_write_byte(((ea - SRAM_BASE) & 0xFFFF) as usize, b);
@@ -1179,6 +1260,7 @@ impl GbaPlatform {
     }
 
     fn trigger_vblank_state(&mut self) {
+        self.vblank_frames = self.vblank_frames.saturating_add(1);
         self.vcount = 160;
         self.io[0x06] = 160;
         self.io[0x07] = 0;

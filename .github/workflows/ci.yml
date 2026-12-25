@@ -34,14 +34,18 @@ jobs:
       - name: Build release binary
         run: cargo build --release --bin unirecomp
 
-      - name: Package binary and run selftest
+      - name: Package binary, run selftest & AOT C11 verification
         shell: bash
         run: |
-          mkdir -p dist/selftest_out dist/fixtures
+          mkdir -p dist/selftest_out dist/fixtures dist/aot_samples
           cp "target/release/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
           cp README.md ARCHITECTURE.md dist/
           "./dist/${{ matrix.bin }}" selftest --out-dir dist/selftest_out --json > dist/selftest_report.json
           "./dist/${{ matrix.bin }}" extract-fixtures dist/fixtures
+          "./dist/${{ matrix.bin }}" recompile dist/fixtures/demo_mode3.gba --out-dir dist/aot_samples/demo_mode3 --build --verify
+          "./dist/${{ matrix.bin }}" recompile dist/fixtures/demo_homebrew.pkg --out-dir dist/aot_samples/demo_homebrew --build --verify
+          "./dist/${{ matrix.bin }}" recompile dist/fixtures/demo_trap.gba --out-dir dist/aot_samples/demo_trap --build --verify
+          "./dist/${{ matrix.bin }}" recompile dist/fixtures/demo_folder --out-dir dist/aot_samples/demo_folder --build --verify
           cat dist/selftest_report.json
 
       - name: Upload PC binary artifact

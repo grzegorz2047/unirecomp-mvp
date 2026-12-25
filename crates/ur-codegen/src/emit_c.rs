@@ -228,6 +228,10 @@ fn generate_c_source(
     let _ = writeln!(out, "    uint64_t block_steps = 0ULL;");
     let _ = writeln!(out, "    size_t traps_before = 0u;");
     let _ = writeln!(out, "    while (!cpu->halted && steps < max_steps) {{");
+    if is_gba {
+        let _ = writeln!(out, "        ur_gba_irq_hook(gba, cpu);");
+        let _ = writeln!(out, "        if (cpu->halted) break;");
+    }
     let _ = writeln!(out, "        block_steps = 0ULL;");
     let _ = writeln!(out, "        traps_before = {bus_var}->traps.len;");
     let _ = writeln!(out, "        switch (cpu->pc) {{");
@@ -450,7 +454,7 @@ fn emit_op(out: &mut String, op: &IrOp, insn_addr: u64, _arch: Arch, is_gba: boo
                 width_c(*width),
                 if *set_flags { "true" } else { "false" }
             );
-            if matches!(alu, AluOp::Cmp | AluOp::Tst) {
+            if matches!(alu, AluOp::Cmp | AluOp::Tst | AluOp::Teq) {
                 let _ = writeln!(out, "{indent}(void){call};");
             } else {
                 let _ = writeln!(out, "{indent}{};", write_reg_stmt(*dst, *width, &call));
@@ -527,6 +531,23 @@ fn emit_op(out: &mut String, op: &IrOp, insn_addr: u64, _arch: Arch, is_gba: boo
             let _ = writeln!(out, "{indent}goto ur_after_block;");
             false
         }
+        IrOp::ReadPsr { dst, spsr } => {
+            let _ = writeln!(
+                out,
+                "{indent}{};",
+                write_reg_stmt(*dst, Width::W32, &format!("(uint64_t)ur_cpu_read_psr(cpu, {})", if *spsr { "true" } else { "false" }))
+            );
+            false
+        }
+        IrOp::WritePsr { spsr, field_mask, src } => {
+            let v = operand_expr(*src);
+            let _ = writeln!(
+                out,
+                "{indent}ur_cpu_write_psr(cpu, {}, 0x{field_mask:x}u, (uint32_t)({v}));",
+                if *spsr { "true" } else { "false" }
+            );
+            false
+        }
         IrOp::Halt { reason } => {
             let _ = writeln!(out, "{indent}cpu->halted = true;");
             let _ = writeln!(out, "{indent}cpu->halt_reason = \"{}\";", escape_c_str(reason));
@@ -599,8 +620,11 @@ fn cond_c(c: Cond) -> &'static str {
 fn alu_c(a: AluOp) -> &'static str {
     match a {
         AluOp::Add => "UR_ALU_ADD",
+        AluOp::Adc => "UR_ALU_ADC",
         AluOp::Sub => "UR_ALU_SUB",
+        AluOp::Sbc => "UR_ALU_SBC",
         AluOp::Rsb => "UR_ALU_RSB",
+        AluOp::Rsc => "UR_ALU_RSC",
         AluOp::Mul => "UR_ALU_MUL",
         AluOp::And => "UR_ALU_AND",
         AluOp::Orr => "UR_ALU_ORR",
@@ -612,6 +636,7 @@ fn alu_c(a: AluOp) -> &'static str {
         AluOp::Ror => "UR_ALU_ROR",
         AluOp::Cmp => "UR_ALU_CMP",
         AluOp::Tst => "UR_ALU_TST",
+        AluOp::Teq => "UR_ALU_TEQ",
         AluOp::Not => "UR_ALU_NOT",
     }
 }

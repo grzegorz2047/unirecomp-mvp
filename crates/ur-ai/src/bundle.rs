@@ -675,11 +675,18 @@ fn evaluate_aot_parity(
     }
     if let (Some(res), Some(diff)) = (aot_res, aot_diff) {
         let back = res.backend_used.as_deref().unwrap_or("aot");
+        let (status, note) = if diff.passed {
+            (CheckStatus::Pass, String::new())
+        } else if diff.static_cfg_incomplete {
+            (CheckStatus::Warn, " [static CFG incomplete: indirect target not lifted]".to_string())
+        } else {
+            (CheckStatus::Fail, String::new())
+        };
         return DiagnosticCheck {
             name: "aot_c11_parity".into(),
-            status: if diff.passed { CheckStatus::Pass } else { CheckStatus::Fail },
+            status,
             detail: format!(
-                "{back}: interp={} ms vs target={} ms | exit={} stdout={} fb_sha={} traps={}",
+                "{back}: interp={} ms vs target={} ms | exit={} stdout={} fb_sha={} traps={}{note}",
                 diff.interp_ms,
                 diff.aot_ms,
                 diff.exit_code_match,

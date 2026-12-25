@@ -28,6 +28,7 @@ mod tests {
         let cases = vec![
             ("mode3", load_demo_mode3_gba().unwrap()),
             ("trap", load_demo_trap_gba().unwrap()),
+            ("crt0_thumb", load_demo_crt0_thumb_gba().unwrap()),
             ("pkg", load_demo_homebrew_pkg().unwrap()),
             ("folder", load_demo_folder().unwrap()),
         ];

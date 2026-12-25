@@ -47,11 +47,14 @@ jobs:
           "./dist/${{ matrix.bin }}" recompile dist/fixtures/demo_mode3.gba --out-dir dist/aot_samples/demo_mode3 --backend c11 --build --verify
           "./dist/${{ matrix.bin }}" recompile dist/fixtures/demo_homebrew.pkg --out-dir dist/aot_samples/demo_homebrew --backend c11 --build --verify
           "./dist/${{ matrix.bin }}" recompile dist/fixtures/demo_trap.gba --out-dir dist/aot_samples/demo_trap --backend c11 --build --verify
+          "./dist/${{ matrix.bin }}" recompile dist/fixtures/demo_crt0_thumb.gba --out-dir dist/aot_samples/demo_crt0_thumb --backend c11 --build --verify
           "./dist/${{ matrix.bin }}" recompile dist/fixtures/demo_folder --out-dir dist/aot_samples/demo_folder --backend c11 --build --verify
           "./dist/${{ matrix.bin }}" recompile dist/fixtures/demo_mode3.gba --out-dir dist/jit_samples/demo_mode3 --backend jit --build --verify
+          "./dist/${{ matrix.bin }}" recompile dist/fixtures/demo_crt0_thumb.gba --out-dir dist/jit_samples/demo_crt0_thumb --backend jit --build --verify
           "./dist/${{ matrix.bin }}" recompile dist/fixtures/demo_homebrew.pkg --out-dir dist/jit_samples/demo_homebrew --backend jit --build --verify
           if [ "${{ runner.os }}" = "Windows" ]; then
             "./dist/${{ matrix.bin }}" recompile dist/fixtures/demo_mode3.gba --out-dir "${RUNNER_TEMP}/msvc_mode3" --backend c11 --cc msvc --build --verify
+            "./dist/${{ matrix.bin }}" recompile dist/fixtures/demo_crt0_thumb.gba --out-dir "${RUNNER_TEMP}/msvc_crt0" --backend c11 --cc msvc --build --verify
             "./dist/${{ matrix.bin }}" recompile dist/fixtures/demo_homebrew.pkg --out-dir "${RUNNER_TEMP}/msvc_pkg" --backend c11 --cc msvc --build --verify
           fi
           "./dist/${{ matrix.bin }}" diagnose --all --out-dir dist/build_diag --with-aot

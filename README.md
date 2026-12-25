@@ -3,27 +3,27 @@
 Universal multi-format binary lifting, shared **UniIR** deterministic runtime, **AOT C11 native recompiler**, **built-in pure-Rust native x86-64 JIT** (works on clean Windows/Linux PCs with **zero C compiler installed**), and **local-AI shim review / synthesis** written in 100% pure Rust (`std`, zero external crates).
 
 UniRecomp proves a neuro-symbolic architecture on **two fundamentally different target styles** using one unified runtime:
-1. **Hardware / LLE+MMIO:** Clean-room `.gba` ROMs (ARM7TDMI 32-bit ARM + core Thumb lifting, DMA3, BIOS SWI HLE, Mode 3/4 framebuffer rendering, MMIO trap capture).
+1. **Hardware / LLE+MMIO:** Clean-room `.gba` ROMs (ARMv4T + all 19 Thumb formats incl. fused `BL`, `MRS`/`MSR` & banked `SP`/`LR`, DMA0–3, VBlank IRQ hook, BIOS SWIs incl. `LZ77`/`RL`/`RegisterRamReset`, Mode 0+OBJ / Mode 3 / Mode 4 rendering, MMIO trap capture).
 2. **Container + OS/ABI HLE:** Unencrypted PlayStation-style `.pkg` containers (`\x7fCNT` + `param.sfo` + `eboot.bin` ELF64 in FreeBSD/Orbis ABI) and folder bundles (`manifest.json` + Linux SysV ELF64).
 
 Encrypted retail `.pkg` files are intentionally rejected with `EncryptedUnsupported` — no DRM/decryption bypass is performed or planned.
 
 ## Quickstart (PC Binary)
 
-Download the prebuilt release archive from **GitHub Releases** (`unirecomp-v0.3.0-windows-x64.zip` or `unirecomp-v0.3.0-linux-x64.tar.gz`), or build from source:
+Download the prebuilt release archive from **GitHub Releases** (`unirecomp-v0.4.0-windows-x64.zip` or `unirecomp-v0.4.0-linux-x64.tar.gz`), or build from source:
 
 ```bash
 cargo build --release --bin unirecomp
 ```
 
-### 0. Generate a Deep Diagnostic Pack for a Local AI Session (`v0.3.0`)
+### 0. Generate a Deep Diagnostic Pack for a Local AI Session (`v0.4.0`)
 ```powershell
 .\unirecomp.exe diagnose --all --out-dir .\build_diag --with-aot
 ```
 Then open `.\build_diag\INDEX.md` directly in your local AI session (no HTTP server required). The self-contained pack contains:
 - `INDEX.md` & `summary.json` — host `doctor` snapshot, master target scorecard, and ready-to-use local AI review instructions.
-- Per-target folders (`demo_mode3/`, `demo_trap/`, `demo_homebrew/`, `demo_folder/`) with:
-  - `REPORT.md` — 10-section diagnostic report (header sanity, static IR coverage & unsupported opcodes, exercised platform events, interpreter/JIT register & flag parity, AOT C11 parity, traps, tail trace, hot blocks, 4x4 RGB grid & 24x8 ASCII framebuffer preview).
+- Per-target folders (`demo_mode3/`, `demo_trap/`, `demo_crt0_thumb/`, `demo_homebrew/`, `demo_folder/`) with:
+  - `REPORT.md` — 10-section diagnostic report (header sanity, static IR coverage & unsupported opcodes, exercised platform events incl. IRQs, interpreter/JIT register & flag parity, AOT C11 parity, traps, tail trace, hot blocks, 4x4 RGB grid & 24x8 ASCII framebuffer preview).
   - `diagnostic_bundle.json` (`unirecomp.diagnostic.v2`) — full machine-readable telemetry.
   - `lifted_ir.txt` — static `UniIR` CFG dump.
   - `framebuffer.bmp` — rendered image (for graphical targets).
@@ -31,7 +31,7 @@ Then open `.\build_diag\INDEX.md` directly in your local AI session (no HTTP ser
 
 Single-target diagnostics also work on any file or folder (including graceful static-only reports for `.exe` PE/COFF headers):
 ```powershell
-.\unirecomp.exe diagnose .\fixtures\demo_trap.gba --out-dir .\trap_diag --with-aot
+.\unirecomp.exe diagnose .\fixtures\demo_crt0_thumb.gba --out-dir .\crt0_diag --with-aot
 ```
 
 ### 1. Check available backends & compilers (`doctor`)
@@ -51,7 +51,7 @@ Checks:
 Works **out-of-the-box even without any C compiler installed** (`--backend auto` uses C11 if discovered, otherwise automatically builds a standalone native x86-64 JIT executable!):
 ```powershell
 .\unirecomp.exe recompile .\fixtures\demo_homebrew.pkg --out-dir .\moj_aot_pkg --build --verify
-.\unirecomp.exe recompile .\fixtures\demo_mode3.gba --out-dir .\moj_aot_mode3 --backend jit --build --verify
+.\unirecomp.exe recompile .\fixtures\demo_crt0_thumb.gba --out-dir .\moj_aot_crt0 --backend jit --build --verify
 .\unirecomp.exe recompile .\fixtures\demo_mode3.gba --out-dir .\moj_aot_c11 --backend c11 --build --verify
 .\unirecomp.exe recompile .\fixtures\demo_homebrew.pkg --out-dir .\moj_msvc_pkg --backend c11 --cc msvc --build --verify
 
@@ -63,7 +63,7 @@ Works **out-of-the-box even without any C compiler installed** (`--backend auto`
 ```bash
 ./unirecomp extract-fixtures ./fixtures_local
 ./unirecomp inspect ./fixtures_local/demo_homebrew.pkg --json
-./unirecomp lift ./fixtures_local/demo_mode3.gba --max-insns 60
+./unirecomp lift ./fixtures_local/demo_crt0_thumb.gba --max-insns 120
 ./unirecomp run ./fixtures_local/demo_mode3.gba --jit --out-fb mode3_jit.bmp
 ./unirecomp run ./fixtures_local/demo_homebrew.pkg --out-fb pkg.bmp --report pkg_report.json
 ```
@@ -83,10 +83,10 @@ Works **out-of-the-box even without any C compiler installed** (`--backend auto`
 ```
 
 ## Workspace Layout
-- `crates/ur-core` — Zero-dependency SHA-256, JSON codec, RGB24/BMP/PPM framebuffer (incl. 4x4 RGB grid & ASCII preview), VFS, `.gba`/`.sfo`/`.pkg`/`ELF64`/`PE` detectors, embedded fixtures.
-- `crates/ur-ir` — `UniIR` architecture-neutral IR types (`IrOp`, `IrBlock`, `IrProgram`), text & JSON formatters.
-- `crates/ur-lifter` — Real ARM7TDMI (ARMv4T + core Thumb) and x86-64 decoders lifting to `UniIR` + static CFG discovery.
-- `crates/ur-runtime` — Deterministic `UniIR` interpreter with block cache, canonical flags, `ShimTrap` & `PlatformEvent` telemetry, tail trace, hot blocks, GBA bus/Mode 3/4 PPU/DMA3/BIOS-HLE, and POSIX/Orbis HLE platform.
+- `crates/ur-core` — Zero-dependency SHA-256, JSON codec, RGB24/BMP/PPM framebuffer (incl. 4x4 RGB grid & ASCII preview), VFS, `.gba`/`.sfo`/`.pkg`/`ELF64`/`PE` detectors, embedded fixtures (`demo_mode3.gba`, `demo_trap.gba`, `demo_crt0_thumb.gba`, `demo_homebrew.pkg`, `demo_folder`).
+- `crates/ur-ir` — `UniIR` architecture-neutral IR types (`IrOp` incl. `ReadPsr`/`WritePsr`, `AluOp` incl. `Adc`/`Sbc`/`Rsc`/`Teq`, `IrBlock`, `IrProgram`), text & JSON formatters.
+- `crates/ur-lifter` — ARMv4T + all 19 Thumb formats (with fused 32-bit `BL`) and x86-64 decoders lifting to `UniIR` + constant-tracking static CFG discovery.
+- `crates/ur-runtime` — Deterministic `UniIR` interpreter with PSR/banked `SP`/`LR`, canonical flags, `ShimTrap` & `PlatformEvent` telemetry, tail trace, hot blocks, GBA mirrors/DMA0–3/VBlank IRQ/BIOS SWIs/Mode 0+OBJ/3/4, and POSIX/Orbis HLE platform.
 - `crates/ur-codegen` — Dual native backends: portable ISO C11 AOT (`emit_c.rs`, `runtime_c.rs`), smart Windows/Unix compiler discovery (`driver.rs`), pure-Rust native x86-64 `W^X` JIT (`x86_64_jit.rs`), and zero-compiler standalone executable bundler (`bundle_exe.rs`).
 - `crates/ur-ai` — Deep diagnostic pack engine (`unirecomp.diagnostic.v2`, `INDEX.md`, `REPORT.md`, `summary.json`) and optional pure-Rust HTTP/1.1 client.
 - `crates/ur-cli` — Single standalone `unirecomp` / `unirecomp.exe` binary.
@@ -97,4 +97,4 @@ Works **out-of-the-box even without any C compiler installed** (`--backend auto`
 cargo test --workspace
 ```
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the design overview and roadmap.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the design overview and the full **`v0.4.0` → `v1.0.0` Roadmap**.

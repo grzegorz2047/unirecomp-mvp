@@ -111,6 +111,7 @@ pub struct DifferentialResult {
     pub traps_match: bool,
     pub interp_fb_sha: Option<String>,
     pub aot_fb_sha: Option<String>,
+    pub static_cfg_incomplete: bool,
     pub mismatches: Vec<String>,
 }
 
@@ -124,6 +125,7 @@ impl DifferentialResult {
             ("stdout_match", JsonValue::Bool(self.stdout_match)),
             ("fb_sha_match", JsonValue::Bool(self.fb_sha_match)),
             ("traps_match", JsonValue::Bool(self.traps_match)),
+            ("static_cfg_incomplete", JsonValue::Bool(self.static_cfg_incomplete)),
             (
                 "interp_fb_sha",
                 self.interp_fb_sha.clone().map(JsonValue::String).unwrap_or(JsonValue::Null),
@@ -651,6 +653,12 @@ pub fn verify_aot_against_interpreter(
         mismatches.push(format!("traps mismatch: interp={interp_traps:?} aot={aot_traps:?}"));
     }
 
+    let static_cfg_incomplete = aot_json
+        .get("halt_reason")
+        .and_then(|v| v.as_str())
+        .map(|s| s == "no lifted AOT block at target PC")
+        .unwrap_or(false);
+
     Ok(DifferentialResult {
         passed: mismatches.is_empty(),
         interp_ms,
@@ -661,6 +669,7 @@ pub fn verify_aot_against_interpreter(
         traps_match,
         interp_fb_sha,
         aot_fb_sha,
+        static_cfg_incomplete,
         mismatches,
     })
 }

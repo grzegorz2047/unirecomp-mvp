@@ -15,7 +15,7 @@ mod imp {
     };
     use ur_lifter::lift_block;
     use ur_runtime::cpu::{CpuState, Flags};
-    use ur_runtime::platform::gba::{GbaPlatform, ROM_BASE};
+    use ur_runtime::platform::gba::{gba_step_irq_hook, GbaPlatform, BIOS_IRQ_RET, ROM_BASE};
     use ur_runtime::platform::posix_orbis::{AbiMode, PosixOrbisPlatform, INITIAL_RSP};
     use ur_runtime::{FramebufferSummary, RunConfig, RunReport, ShimTrap, TraceEntry, TrapKind};
 
@@ -38,6 +38,18 @@ mod imp {
         pub halted: u8,           // 201
         pub has_exit_code: u8,    // 202
         pub _pad: [u8; 5],        // 203..208
+        pub cpsr_mode: u8,        // 208
+        pub cpsr_irq_disable: u8, // 209
+        pub cpsr_fiq_disable: u8, // 210
+        pub _pad2: u8,            // 211
+        pub spsr_irq: u32,        // 212
+        pub spsr_svc: u32,        // 216
+        pub banked_sp_usr: u32,   // 220
+        pub banked_lr_usr: u32,   // 224
+        pub banked_sp_irq: u32,   // 228
+        pub banked_lr_irq: u32,   // 232
+        pub banked_sp_svc: u32,   // 236
+        pub banked_lr_svc: u32,   // 240
     }
 
     const OFF_GPR: i32 = 0;
@@ -73,6 +85,18 @@ mod imp {
                 halted: 0,
                 has_exit_code: 0,
                 _pad: [0; 5],
+                cpsr_mode: 0x1F,
+                cpsr_irq_disable: 0,
+                cpsr_fiq_disable: 0,
+                _pad2: 0,
+                spsr_irq: 0x1F,
+                spsr_svc: 0x1F,
+                banked_sp_usr: 0x0300_7F00,
+                banked_lr_usr: 0,
+                banked_sp_irq: 0x0300_7FA0,
+                banked_lr_irq: 0,
+                banked_sp_svc: 0x0300_7FE0,
+                banked_lr_svc: 0,
             }
         }
 
@@ -91,16 +115,41 @@ mod imp {
                 v: self.flags_v != 0,
                 c: self.flags_c != 0,
             };
+            st.cpsr_mode = self.cpsr_mode;
+            st.cpsr_irq_disable = self.cpsr_irq_disable != 0;
+            st.cpsr_fiq_disable = self.cpsr_fiq_disable != 0;
+            st.spsr_irq = self.spsr_irq;
+            st.spsr_svc = self.spsr_svc;
+            st.banked_sp_usr = self.banked_sp_usr;
+            st.banked_lr_usr = self.banked_lr_usr;
+            st.banked_sp_irq = self.banked_sp_irq;
+            st.banked_lr_irq = self.banked_lr_irq;
+            st.banked_sp_svc = self.banked_sp_svc;
+            st.banked_lr_svc = self.banked_lr_svc;
             st.halted = self.halted != 0;
             st.exit_code = if self.has_exit_code != 0 { Some(self.exit_code) } else { None };
             st
         }
 
         fn sync_from_cpu_state(&mut self, st: &CpuState) {
+            self.gpr = st.gpr;
+            self.pc = st.pc;
+            self.thumb = st.thumb as u8;
             self.flags_z = st.flags.z as u8;
             self.flags_n = st.flags.n as u8;
             self.flags_v = st.flags.v as u8;
             self.flags_c = st.flags.c as u8;
+            self.cpsr_mode = st.cpsr_mode;
+            self.cpsr_irq_disable = st.cpsr_irq_disable as u8;
+            self.cpsr_fiq_disable = st.cpsr_fiq_disable as u8;
+            self.spsr_irq = st.spsr_irq;
+            self.spsr_svc = st.spsr_svc;
+            self.banked_sp_usr = st.banked_sp_usr;
+            self.banked_lr_usr = st.banked_lr_usr;
+            self.banked_sp_irq = st.banked_sp_irq;
+            self.banked_lr_irq = st.banked_lr_irq;
+            self.banked_sp_svc = st.banked_sp_svc;
+            self.banked_lr_svc = st.banked_lr_svc;
             self.halted = st.halted as u8;
             if let Some(code) = st.exit_code {
                 self.has_exit_code = 1;
@@ -121,6 +170,7 @@ mod imp {
         write_mem64: extern "C" fn(*mut c_void, *mut JitCpu, u64, u64),    // offset 40
         syscall_op: extern "C" fn(*mut c_void, *mut JitCpu, u64, u64),     // offset 48
         unimpl_op: extern "C" fn(*mut c_void, *mut JitCpu, u64, u64),      // offset 56
+        psr_op: extern "C" fn(*mut JitCpu, u64, u64, u64) -> u64,          // offset 64
     }
 
     const CB_ALU: u8 = 0;
@@ -131,6 +181,7 @@ mod imp {
     const CB_WRITE64: u8 = 40;
     const CB_SYSCALL: u8 = 48;
     const CB_UNIMPL: u8 = 56;
+    const CB_PSR: u8 = 64;
 
     fn pack_alu(op: AluOp, width: Width, set_flags: bool) -> u64 {
         let op_id = match op {
@@ -149,6 +200,10 @@ mod imp {
             AluOp::Cmp => 12,
             AluOp::Tst => 13,
             AluOp::Not => 14,
+            AluOp::Adc => 15,
+            AluOp::Sbc => 16,
+            AluOp::Rsc => 17,
+            AluOp::Teq => 18,
         };
         let w_id = match width {
             Width::W8 => 0u64,
@@ -186,6 +241,10 @@ mod imp {
                 11 => AluOp::Ror,
                 12 => AluOp::Cmp,
                 13 => AluOp::Tst,
+                15 => AluOp::Adc,
+                16 => AluOp::Sbc,
+                17 => AluOp::Rsc,
+                18 => AluOp::Teq,
                 _ => AluOp::Not,
             };
             let width = match (packed >> 8) & 0x3 {
@@ -199,6 +258,22 @@ mod imp {
             let res = st.exec_alu(op, width, lhs, rhs, set_flags);
             c.sync_from_cpu_state(&st);
             res
+        }
+    }
+
+    extern "C" fn cb_psr_op(cpu: *mut JitCpu, is_write: u64, packed_meta: u64, val: u64) -> u64 {
+        unsafe {
+            let c = &mut *cpu;
+            let mut st = c.to_cpu_state();
+            let spsr = (packed_meta & 1) != 0;
+            if is_write != 0 {
+                let field_mask = ((packed_meta >> 8) & 0x1F) as u8;
+                st.write_psr(spsr, field_mask, val as u32);
+                c.sync_from_cpu_state(&st);
+                0
+            } else {
+                st.read_psr(spsr) as u64
+            }
         }
     }
 
@@ -290,6 +365,7 @@ mod imp {
         write_mem64: cb_write_mem64,
         syscall_op: cb_syscall_op,
         unimpl_op: cb_unimpl_op,
+        psr_op: cb_psr_op,
     };
 
     // --- W^X executable memory allocation (pure OS FFI, zero crates) ---
@@ -929,7 +1005,7 @@ mod imp {
                     emit_write_reg(a, arch, *dst, *width, RAX);
                 } else {
                     emit_call_alu(a, *alu, *width, *set_flags, *lhs, *rhs);
-                    if !matches!(alu, AluOp::Cmp | AluOp::Tst) {
+                    if !matches!(alu, AluOp::Cmp | AluOp::Tst | AluOp::Teq) {
                         emit_write_reg(a, arch, *dst, *width, RAX);
                     }
                 }
@@ -1019,6 +1095,28 @@ mod imp {
                 a.store_cpu_u64(OFF_PC, RAX);
                 epilogue_jumps.push(a.jmp_placeholder());
                 true
+            }
+            IrOp::ReadPsr { dst, spsr } => {
+                a.mov_ri64(R10, 0);
+                a.mov_ri64(R11, *spsr as u64);
+                a.mov_rr(ARG0, R12);
+                a.mov_rr(ARG1, R10);
+                a.mov_rr(ARG2, R11);
+                a.mov_rr(ARG3, R10);
+                a.call_cb(CB_PSR);
+                emit_write_reg(a, arch, *dst, Width::W32, RAX);
+                false
+            }
+            IrOp::WritePsr { spsr, field_mask, src } => {
+                emit_load_operand(a, R11, *src);
+                a.mov_ri64(R10, 1);
+                a.mov_ri64(RBX, (*spsr as u64) | ((*field_mask as u64) << 8));
+                a.mov_rr(ARG0, R12);
+                a.mov_rr(ARG1, R10);
+                a.mov_rr(ARG2, RBX);
+                a.mov_rr(ARG3, R11);
+                a.call_cb(CB_PSR);
+                false
             }
             IrOp::Halt { .. } => {
                 a.mov_ri64(RAX, 1);
@@ -1111,6 +1209,14 @@ mod imp {
         let mut unimpl_ops = 0usize;
 
         while cpu.halted == 0 && cpu.steps < cfg.max_steps {
+            if cpu.pc == BIOS_IRQ_RET || gba.vblank_irq_pending {
+                let mut st = cpu.to_cpu_state();
+                gba_step_irq_hook(&mut gba, &mut st);
+                cpu.sync_from_cpu_state(&st);
+                if cpu.halted != 0 {
+                    break;
+                }
+            }
             let key = (cpu.pc, cpu.thumb != 0);
             if !cache.contains_key(&key) {
                 let block = {
@@ -1291,6 +1397,7 @@ mod imp {
             let cases = vec![
                 ("mode3", load_demo_mode3_gba().unwrap()),
                 ("trap", load_demo_trap_gba().unwrap()),
+                ("crt0_thumb", load_demo_crt0_thumb_gba().unwrap()),
                 ("pkg", load_demo_homebrew_pkg().unwrap()),
                 ("folder", load_demo_folder().unwrap()),
             ];

@@ -1,7 +1,7 @@
 //! Deterministic UniIR execution engine with block cache, tracing, and trap reporting.
 
 use crate::cpu::{sign_extend, CpuState};
-use crate::platform::gba::{GbaPlatform, ROM_BASE};
+use crate::platform::gba::{gba_step_irq_hook, GbaPlatform, ROM_BASE};
 use crate::platform::posix_orbis::{AbiMode, PosixOrbisPlatform, INITIAL_RSP};
 use crate::trap::{PlatformEvent, ShimTrap, TrapKind};
 use std::collections::{BTreeMap, VecDeque};
@@ -257,6 +257,10 @@ fn run_gba(target: &LoadedTarget, rom: Vec<u8>, cfg: &RunConfig) -> (RunReport, 
     let mut unimpl_ops = 0usize;
 
     while !cpu.halted && steps < cfg.max_steps {
+        gba_step_irq_hook(&mut gba, &mut cpu);
+        if cpu.halted {
+            break;
+        }
         let key = (cpu.pc, cpu.thumb);
         if !cache.contains_key(&key) {
             let block = {
@@ -268,6 +272,7 @@ fn run_gba(target: &LoadedTarget, rom: Vec<u8>, cfg: &RunConfig) -> (RunReport, 
         *block_hits.entry(cpu.pc).or_insert(0) += 1;
         let block = cache.get(&key).expect("block inserted").clone();
         let trap_before = gba.traps.len();
+        let steps_before = steps;
         execute_block(
             &block,
             &mut cpu,
@@ -279,7 +284,7 @@ fn run_gba(target: &LoadedTarget, rom: Vec<u8>, cfg: &RunConfig) -> (RunReport, 
             &mut tail_trace,
             tail_cap,
         );
-        gba.tick(block.guest_insns.len() as u64);
+        gba.tick(steps - steps_before);
         if cfg.strict && gba.traps.len() > trap_before {
             cpu.halted = true;
             cpu.halt_reason = Some("strict mode aborted on shim trap".into());
@@ -464,7 +469,7 @@ fn execute_block(
                     let l = read_operand(cpu, *lhs);
                     let r = read_operand(cpu, *rhs);
                     let res = cpu.exec_alu(*alu, *width, l, r, *set_flags);
-                    if !matches!(alu, ur_ir::AluOp::Cmp | ur_ir::AluOp::Tst) {
+                    if !matches!(alu, ur_ir::AluOp::Cmp | ur_ir::AluOp::Tst | ur_ir::AluOp::Teq) {
                         cpu.write_reg(*dst, *width, res);
                     }
                 }
@@ -520,6 +525,14 @@ fn execute_block(
                     cpu.pc = *ret_addr;
                     jumped = true;
                     break;
+                }
+                IrOp::ReadPsr { dst, spsr } => {
+                    let v = cpu.read_psr(*spsr) as u64;
+                    cpu.write_reg(*dst, Width::W32, v);
+                }
+                IrOp::WritePsr { spsr, field_mask, src } => {
+                    let v = read_operand(cpu, *src) as u32;
+                    cpu.write_psr(*spsr, *field_mask, v);
                 }
                 IrOp::Halt { reason } => {
                     cpu.halted = true;

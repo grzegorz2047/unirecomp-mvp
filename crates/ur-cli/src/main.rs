@@ -13,8 +13,8 @@ use ur_codegen::{
     run_target_jit, verify_aot_against_interpreter, RecompileBackend, RecompileOptions,
 };
 use ur_core::fixtures::{
-    extract_all_fixtures, load_demo_folder, load_demo_homebrew_pkg, load_demo_mode3_gba,
-    load_demo_trap_gba,
+    extract_all_fixtures, load_demo_crt0_thumb_gba, load_demo_folder, load_demo_homebrew_pkg,
+    load_demo_mode3_gba, load_demo_trap_gba,
 };
 use ur_core::formats::detect::{load_target, LoadedTarget};
 use ur_core::json::JsonValue;
@@ -486,6 +486,11 @@ fn cmd_diagnose(args: &[String]) -> Result<(), String> {
                 load_demo_trap_gba().map_err(|e| e.to_string())?,
             ),
             (
+                "demo_crt0_thumb",
+                "demo_crt0_thumb.gba",
+                load_demo_crt0_thumb_gba().map_err(|e| e.to_string())?,
+            ),
+            (
                 "demo_homebrew",
                 "demo_homebrew.pkg",
                 load_demo_homebrew_pkg().map_err(|e| e.to_string())?,
@@ -843,6 +848,34 @@ fn cmd_selftest(args: &[String]) -> Result<(), String> {
         "demo_folder",
         ok4,
         format!("exit={:?} traps={} stdout={:?}", rep4.exit_code, rep4.traps.len(), rep4.stdout.trim()),
+    ));
+
+    // 5. GBA ARMv4T crt0 + Thumb + Mode 0 + OBJ + LZ77 + VBlank IRQ
+    let crt0 = load_demo_crt0_thumb_gba().map_err(|e| e.to_string())?;
+    let (rep5, fb5) = run_target(&crt0, &RunConfig::default())?;
+    let irq_ok = rep5.events.iter().any(|e| e.kind == "irq");
+    let fb5_ok = fb5
+        .as_ref()
+        .map(|f| f.width == 240 && f.height == 160 && f.non_black_pixel_count() > 30_000 && f.unique_color_count() >= 4)
+        .unwrap_or(false);
+    let ok5 = crt0.gba.as_ref().map(|h| h.checksum_valid).unwrap_or(false)
+        && rep5.traps.is_empty()
+        && irq_ok
+        && fb5_ok;
+    if let (Some(ref d), Some(ref img)) = (&out_dir, &fb5) {
+        img.write_bmp(&d.join("demo_crt0_thumb.bmp")).map_err(|e| e.to_string())?;
+    }
+    all_ok &= ok5;
+    checks.push(check_entry(
+        "demo_crt0_thumb.gba",
+        ok5,
+        format!(
+            "steps={} frames={} irq={irq_ok} traps={} fb_sha={}",
+            rep5.steps_executed,
+            rep5.frames_rendered,
+            rep5.traps.len(),
+            rep5.framebuffer.as_ref().map(|f| f.sha256.as_str()).unwrap_or("none")
+        ),
     ));
 
     if as_json {

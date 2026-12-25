@@ -42,5 +42,15 @@ mod tests {
         assert_eq!(f_rep.exit_code, Some(0));
         assert_eq!(f_rep.stdout, "UniRecomp Linux-ELF folder payload OK\n");
         assert_eq!(f_rep.traps.len(), 0);
+
+        // 5. GBA ARMv4T crt0 + Thumb + Mode 0 + OBJ + LZ77 + VBlank IRQ
+        let crt0 = load_demo_crt0_thumb_gba().unwrap();
+        let (c_rep, c_fb) = run_target(&crt0, &RunConfig::default()).unwrap();
+        assert_eq!(c_rep.traps.len(), 0, "unexpected crt0 traps: {:?}", c_rep.traps);
+        assert_eq!(c_rep.exit_code, Some(0));
+        assert!(c_rep.events.iter().any(|e| e.kind == "irq"), "expected VBlank IRQ event: {:?}", c_rep.events);
+        let c_fb = c_fb.expect("crt0 framebuffer");
+        assert!(c_fb.non_black_pixel_count() > 30_000);
+        assert!(c_fb.unique_color_count() >= 4);
     }
 }

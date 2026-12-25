@@ -61,12 +61,15 @@ jobs:
           "./${BUNDLE}/${BIN}" recompile "${BUNDLE}/fixtures/demo_mode3.gba" --out-dir "${BUNDLE}/aot_samples/demo_mode3" --backend c11 --build --verify
           "./${BUNDLE}/${BIN}" recompile "${BUNDLE}/fixtures/demo_homebrew.pkg" --out-dir "${BUNDLE}/aot_samples/demo_homebrew" --backend c11 --build --verify
           "./${BUNDLE}/${BIN}" recompile "${BUNDLE}/fixtures/demo_trap.gba" --out-dir "${BUNDLE}/aot_samples/demo_trap" --backend c11 --build --verify
+          "./${BUNDLE}/${BIN}" recompile "${BUNDLE}/fixtures/demo_crt0_thumb.gba" --out-dir "${BUNDLE}/aot_samples/demo_crt0_thumb" --backend c11 --build --verify
           "./${BUNDLE}/${BIN}" recompile "${BUNDLE}/fixtures/demo_folder" --out-dir "${BUNDLE}/aot_samples/demo_folder" --backend c11 --build --verify
           # Verify zero-compiler native JIT standalone packaging in temp dir (keep release archive lean)
           "./${BUNDLE}/${BIN}" recompile "${BUNDLE}/fixtures/demo_mode3.gba" --out-dir "${RUNNER_TEMP}/jit_check_mode3" --backend jit --build --verify
+          "./${BUNDLE}/${BIN}" recompile "${BUNDLE}/fixtures/demo_crt0_thumb.gba" --out-dir "${RUNNER_TEMP}/jit_check_crt0" --backend jit --build --verify
           "./${BUNDLE}/${BIN}" recompile "${BUNDLE}/fixtures/demo_homebrew.pkg" --out-dir "${RUNNER_TEMP}/jit_check_pkg" --backend jit --build --verify
           if [ "${{ runner.os }}" = "Windows" ]; then
             "./${BUNDLE}/${BIN}" recompile "${BUNDLE}/fixtures/demo_mode3.gba" --out-dir "${RUNNER_TEMP}/msvc_mode3" --backend c11 --cc msvc --build --verify
+            "./${BUNDLE}/${BIN}" recompile "${BUNDLE}/fixtures/demo_crt0_thumb.gba" --out-dir "${RUNNER_TEMP}/msvc_crt0" --backend c11 --cc msvc --build --verify
             "./${BUNDLE}/${BIN}" recompile "${BUNDLE}/fixtures/demo_homebrew.pkg" --out-dir "${RUNNER_TEMP}/msvc_pkg" --backend c11 --cc msvc --build --verify
           fi
 

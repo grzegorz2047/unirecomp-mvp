@@ -11,6 +11,8 @@ use std::path::Path;
 
 pub const DEMO_MODE3_GBA: &[u8] = include_bytes!("../../../fixtures/prebuilt/demo_mode3.gba");
 pub const DEMO_TRAP_GBA: &[u8] = include_bytes!("../../../fixtures/prebuilt/demo_trap.gba");
+pub const DEMO_CRT0_THUMB_GBA: &[u8] =
+    include_bytes!("../../../fixtures/prebuilt/demo_crt0_thumb.gba");
 pub const DEMO_HOMEBREW_PKG: &[u8] = include_bytes!("../../../fixtures/prebuilt/demo_homebrew.pkg");
 pub const DEMO_FOLDER_MANIFEST: &[u8] =
     include_bytes!("../../../fixtures/prebuilt/demo_folder/manifest.json");
@@ -25,6 +27,15 @@ pub fn load_demo_mode3_gba() -> Result<LoadedTarget, CoreError> {
 
 pub fn load_demo_trap_gba() -> Result<LoadedTarget, CoreError> {
     load_bytes("embedded://demo_trap.gba", "demo_trap.gba", "gba", DEMO_TRAP_GBA.to_vec())
+}
+
+pub fn load_demo_crt0_thumb_gba() -> Result<LoadedTarget, CoreError> {
+    load_bytes(
+        "embedded://demo_crt0_thumb.gba",
+        "demo_crt0_thumb.gba",
+        "gba",
+        DEMO_CRT0_THUMB_GBA.to_vec(),
+    )
 }
 
 pub fn load_demo_homebrew_pkg() -> Result<LoadedTarget, CoreError> {
@@ -72,6 +83,7 @@ pub fn extract_all_fixtures(out_dir: &Path) -> Result<Vec<String>, CoreError> {
     let files: &[(&str, &[u8])] = &[
         ("demo_mode3.gba", DEMO_MODE3_GBA),
         ("demo_trap.gba", DEMO_TRAP_GBA),
+        ("demo_crt0_thumb.gba", DEMO_CRT0_THUMB_GBA),
         ("demo_homebrew.pkg", DEMO_HOMEBREW_PKG),
         ("demo_folder/manifest.json", DEMO_FOLDER_MANIFEST),
         ("demo_folder/payload.elf", DEMO_FOLDER_PAYLOAD_ELF),

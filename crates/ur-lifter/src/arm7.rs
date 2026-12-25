@@ -433,6 +433,14 @@ fn lift_arm_insn(addr: u64, insn: u32, ops: &mut Vec<IrOp>) -> (String, bool, bo
                 set_flags: false,
             });
         }
+        ops.push(IrOp::Alu {
+            op: AluOp::And,
+            width: Width::W32,
+            dst: T0,
+            lhs: Operand::Reg(T0),
+            rhs: Operand::Imm(0xFFFF_FFFC),
+            set_flags: false,
+        });
         let mut idx = 0u64;
         let mut wrote_pc = false;
         for r in 0..16u8 {
@@ -890,6 +898,14 @@ fn lift_thumb_insn(addr: u64, insn: u16, ops: &mut Vec<IrOp>) -> (String, bool, 
         let rb = ((insn >> 8) & 0x7) as u8;
         let rlist = (insn & 0xFF) as u8;
         ops.push(IrOp::MovReg { dst: T0, width: Width::W32, src: RegId::Guest(rb), set_flags: false });
+        ops.push(IrOp::Alu {
+            op: AluOp::And,
+            width: Width::W32,
+            dst: T0,
+            lhs: Operand::Reg(T0),
+            rhs: Operand::Imm(0xFFFF_FFFC),
+            set_flags: false,
+        });
         let mut count = 0u64;
         for r in 0..8u8 {
             if (rlist & (1 << r)) != 0 {
@@ -941,15 +957,21 @@ fn lift_thumb_insn(addr: u64, insn: u16, ops: &mut Vec<IrOp>) -> (String, bool, 
             }
             return (format!("push {{0x{rlist:02x}}}"), false, false);
         } else {
-            for r in 0..8u8 {
-                if (rlist & (1 << r)) != 0 {
-                    ops.push(IrOp::Load { dst: RegId::Guest(r), addr: SP, width: Width::W32, signed: false });
-                    ops.push(IrOp::Alu { op: AluOp::Add, width: Width::W32, dst: SP, lhs: Operand::Reg(SP), rhs: Operand::Imm(4), set_flags: false });
+            let count = (rlist.count_ones() + u32::from(rbit)) as u64;
+            if count > 0 {
+                ops.push(IrOp::Alu { op: AluOp::And, width: Width::W32, dst: T1, lhs: Operand::Reg(SP), rhs: Operand::Imm(0xFFFF_FFFC), set_flags: false });
+                for r in 0..8u8 {
+                    if (rlist & (1 << r)) != 0 {
+                        ops.push(IrOp::Load { dst: RegId::Guest(r), addr: T1, width: Width::W32, signed: false });
+                        ops.push(IrOp::Alu { op: AluOp::Add, width: Width::W32, dst: T1, lhs: Operand::Reg(T1), rhs: Operand::Imm(4), set_flags: false });
+                    }
                 }
+                if rbit {
+                    ops.push(IrOp::Load { dst: T0, addr: T1, width: Width::W32, signed: false });
+                }
+                ops.push(IrOp::Alu { op: AluOp::Add, width: Width::W32, dst: SP, lhs: Operand::Reg(SP), rhs: Operand::Imm(count * 4), set_flags: false });
             }
             if rbit {
-                ops.push(IrOp::Load { dst: T0, addr: SP, width: Width::W32, signed: false });
-                ops.push(IrOp::Alu { op: AluOp::Add, width: Width::W32, dst: SP, lhs: Operand::Reg(SP), rhs: Operand::Imm(4), set_flags: false });
                 ops.push(IrOp::Alu { op: AluOp::And, width: Width::W32, dst: T0, lhs: Operand::Reg(T0), rhs: Operand::Imm(0xFFFF_FFFE), set_flags: false });
                 ops.push(IrOp::Branch {
                     cond: Cond::Al,

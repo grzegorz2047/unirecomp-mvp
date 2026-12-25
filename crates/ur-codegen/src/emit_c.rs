@@ -498,19 +498,36 @@ fn emit_op(out: &mut String, op: &IrOp, insn_addr: u64, _arch: Arch, is_gba: boo
         }
         IrOp::Load { dst, addr, width, signed } => {
             let a = read_reg_expr(*addr);
-            let raw = if is_gba {
-                format!("ur_gba_read(gba, 0x{insn_addr:x}ULL, {a}, {})", width_c(*width))
-            } else {
-                format!("ur_posix_read(posix, {a}, {})", width_c(*width))
-            };
-            if *signed {
+            if is_gba && *signed && *width == Width::W16 {
+                let _ = writeln!(out, "{indent}{{");
+                let _ = writeln!(out, "{indent}    uint64_t ur_ld_a = {a};");
+                let _ = writeln!(out, "{indent}    uint64_t ur_ld_v = ur_gba_read(gba, 0x{insn_addr:x}ULL, ur_ld_a, UR_W16);");
                 let _ = writeln!(
                     out,
-                    "{indent}{};",
-                    write_reg_stmt(*dst, Width::W64, &format!("(uint64_t)ur_sign_extend({raw}, {})", width_c(*width)))
+                    "{indent}    {};",
+                    write_reg_stmt(
+                        *dst,
+                        Width::W64,
+                        "(uint64_t)ur_sign_extend(ur_ld_v, ((ur_ld_a & 1ULL) != 0ULL) ? UR_W8 : UR_W16)"
+                    )
                 );
+                let _ = writeln!(out, "{indent}}}");
             } else {
-                let _ = writeln!(out, "{indent}{};", write_reg_stmt(*dst, *width, &raw));
+                let raw = if is_gba {
+                    format!("ur_gba_read(gba, 0x{insn_addr:x}ULL, {a}, {})", width_c(*width))
+                } else {
+                    format!("ur_posix_read(posix, {a}, {})", width_c(*width))
+                };
+                if *signed {
+                    let _ = writeln!(
+                        out,
+                        "{indent}{};",
+                        write_reg_stmt(*dst, Width::W64, &format!("(uint64_t)ur_sign_extend({raw}, {})", width_c(*width)))
+                    );
+                } else {
+                    let write_w = if is_gba { Width::W32 } else { *width };
+                    let _ = writeln!(out, "{indent}{};", write_reg_stmt(*dst, write_w, &raw));
+                }
             }
             false
         }

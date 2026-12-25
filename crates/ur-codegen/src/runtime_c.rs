@@ -1137,7 +1137,10 @@ static inline void ur_gba_tick_timers(UrGba *g, uint64_t cycles) {
 }
 
 static inline uint64_t ur_gba_read(UrGba *g, uint64_t pc, uint64_t addr, UrWidth w) {
-    uint64_t a = addr & 0xFFFFFFFFULL;
+    uint64_t raw_a = addr & 0xFFFFFFFFULL;
+    uint64_t a = raw_a;
+    if (w == UR_W32) a &= ~3ULL;
+    else if (w == UR_W16) a &= ~1ULL;
     if (a >= UR_GBA_IO_BASE && a < UR_GBA_IO_BASE + 0x400ULL) {
         if (g->enable_test_trap_mmio && ur_gba_is_test_trap_mmio(a)) {
             ur_gba_record_mmio_trap(g, pc, a, "read", ur_gba_test_trap_hint(a));
@@ -1151,6 +1154,12 @@ static inline uint64_t ur_gba_read(UrGba *g, uint64_t pc, uint64_t addr, UrWidth
     size_t n = (size_t)w / 8u;
     for (size_t i = 0; i < n; i++) {
         val |= ((uint64_t)ur_gba_read_byte_pure(g, a + i)) << (i * 8u);
+    }
+    uint32_t rot = 0u;
+    if (w == UR_W32) rot = (uint32_t)((raw_a & 3ULL) * 8ULL);
+    else if (w == UR_W16) rot = (uint32_t)((raw_a & 1ULL) * 8ULL);
+    if (rot != 0u) {
+        val = (uint64_t)ur_rotr32((uint32_t)val, rot);
     }
     return val;
 }
@@ -1169,6 +1178,7 @@ static inline void ur_gba_run_dma_ch(UrGba *g, size_t ch, uint16_t expected_timi
     bool word32 = (cnt_h & 0x0400u) != 0u;
     int64_t step = word32 ? 4 : 2;
     UrWidth w = word32 ? UR_W32 : UR_W16;
+    uint64_t align_mask = word32 ? ~3ULL : ~1ULL;
     uint16_t dst_ctrl = (uint16_t)((cnt_h >> 5) & 3u);
     uint16_t src_ctrl = (uint16_t)((cnt_h >> 7) & 3u);
     int64_t src_delta = (src_ctrl == 1u) ? -step : ((src_ctrl == 2u) ? 0 : step);
@@ -1176,7 +1186,7 @@ static inline void ur_gba_run_dma_ch(UrGba *g, size_t ch, uint16_t expected_timi
     uint64_t s_addr = (uint64_t)g->dma_sad_cur[ch];
     uint64_t d_addr = (uint64_t)g->dma_dad_cur[ch];
     for (uint32_t i = 0; i < count; i++) {
-        uint64_t v = ur_gba_read(g, 0, s_addr, w);
+        uint64_t v = ur_gba_read(g, 0, s_addr & align_mask, w);
         ur_gba_write(g, 0, d_addr, w, v);
         s_addr = (uint64_t)(uint32_t)((int64_t)s_addr + src_delta);
         d_addr = (uint64_t)(uint32_t)((int64_t)d_addr + dst_delta);
@@ -1244,6 +1254,8 @@ static inline void ur_gba_tick(UrGba *g, uint64_t steps) {
 
 static inline void ur_gba_write(UrGba *g, uint64_t pc, uint64_t addr, UrWidth w, uint64_t val) {
     uint64_t a = addr & 0xFFFFFFFFULL;
+    if (w == UR_W32) a &= ~3ULL;
+    else if (w == UR_W16) a &= ~1ULL;
     size_t n = (size_t)w / 8u;
     if (a >= UR_GBA_IO_BASE && a < UR_GBA_IO_BASE + 0x400ULL) {
         size_t off = (size_t)(a - UR_GBA_IO_BASE);
@@ -1429,11 +1441,11 @@ static inline void ur_gba_swi_bg_affine(UrGba *g, uint64_t pc, uint64_t src, uin
     for (uint32_t i = 0u; i < count; i++) {
         int32_t orig_x = (int32_t)ur_gba_read_u32_pure(g, src);
         int32_t orig_y = (int32_t)ur_gba_read_u32_pure(g, src + 4ULL);
-        int32_t disp_x = (int32_t)(int16_t)(uint16_t)ur_gba_read(g, pc, src + 8ULL, UR_W16);
-        int32_t disp_y = (int32_t)(int16_t)(uint16_t)ur_gba_read(g, pc, src + 10ULL, UR_W16);
-        int32_t sx = (int32_t)(int16_t)(uint16_t)ur_gba_read(g, pc, src + 12ULL, UR_W16);
-        int32_t sy = (int32_t)(int16_t)(uint16_t)ur_gba_read(g, pc, src + 14ULL, UR_W16);
-        uint16_t angle = (uint16_t)ur_gba_read(g, pc, src + 16ULL, UR_W16);
+        int32_t disp_x = (int32_t)(int16_t)(uint16_t)ur_gba_read(g, pc, (src + 8ULL) & ~1ULL, UR_W16);
+        int32_t disp_y = (int32_t)(int16_t)(uint16_t)ur_gba_read(g, pc, (src + 10ULL) & ~1ULL, UR_W16);
+        int32_t sx = (int32_t)(int16_t)(uint16_t)ur_gba_read(g, pc, (src + 12ULL) & ~1ULL, UR_W16);
+        int32_t sy = (int32_t)(int16_t)(uint16_t)ur_gba_read(g, pc, (src + 14ULL) & ~1ULL, UR_W16);
+        uint16_t angle = (uint16_t)ur_gba_read(g, pc, (src + 16ULL) & ~1ULL, UR_W16);
         int32_t s = ur_gba_sin_q14(angle);
         int32_t c = ur_gba_cos_q14(angle);
         int32_t pa = ur_asr32(c * sx, 14u);
@@ -1456,9 +1468,9 @@ static inline void ur_gba_swi_bg_affine(UrGba *g, uint64_t pc, uint64_t src, uin
 static inline void ur_gba_swi_obj_affine(UrGba *g, uint64_t pc, uint64_t src, uint64_t dst, uint32_t count, uint32_t stride) {
     uint64_t step = (uint64_t)stride;
     for (uint32_t i = 0u; i < count; i++) {
-        int32_t sx = (int32_t)(int16_t)(uint16_t)ur_gba_read(g, pc, src, UR_W16);
-        int32_t sy = (int32_t)(int16_t)(uint16_t)ur_gba_read(g, pc, src + 2ULL, UR_W16);
-        uint16_t angle = (uint16_t)ur_gba_read(g, pc, src + 4ULL, UR_W16);
+        int32_t sx = (int32_t)(int16_t)(uint16_t)ur_gba_read(g, pc, src & ~1ULL, UR_W16);
+        int32_t sy = (int32_t)(int16_t)(uint16_t)ur_gba_read(g, pc, (src + 2ULL) & ~1ULL, UR_W16);
+        uint16_t angle = (uint16_t)ur_gba_read(g, pc, (src + 4ULL) & ~1ULL, UR_W16);
         int32_t s = ur_gba_sin_q14(angle);
         int32_t c = ur_gba_cos_q14(angle);
         int32_t pa = ur_asr32(c * sx, 14u);
@@ -1642,9 +1654,10 @@ static inline void ur_gba_swi(UrGba *g, uint64_t pc, uint32_t swi_num, UrCpu *cp
             bool fixed = (ctrl & (1u << 24)) != 0u;
             UrWidth w = (num == 0x0Cu || (ctrl & (1u << 26)) != 0u) ? UR_W32 : UR_W16;
             uint64_t step = (uint64_t)w / 8ULL;
-            uint64_t fill = fixed ? ur_gba_read(g, pc, src, w) : 0ULL;
+            uint64_t align_mask = (w == UR_W32) ? ~3ULL : ~1ULL;
+            uint64_t fill = fixed ? ur_gba_read(g, pc, src & align_mask, w) : 0ULL;
             for (uint64_t i = 0; i < count; i++) {
-                uint64_t val = fixed ? fill : ur_gba_read(g, pc, src + i * step, w);
+                uint64_t val = fixed ? fill : ur_gba_read(g, pc, (src + i * step) & align_mask, w);
                 ur_gba_write(g, pc, dst + i * step, w, val);
             }
             break;

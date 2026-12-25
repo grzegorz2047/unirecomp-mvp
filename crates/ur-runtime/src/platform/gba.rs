@@ -646,7 +646,12 @@ impl GbaPlatform {
     }
 
     pub fn read_mem(&mut self, guest_pc: u64, addr: u64, width: Width) -> u64 {
-        let a = addr & 0xFFFF_FFFF;
+        let raw_a = addr & 0xFFFF_FFFF;
+        let a = match width {
+            Width::W32 => raw_a & !3,
+            Width::W16 => raw_a & !1,
+            _ => raw_a,
+        };
         let is_io = (IO_BASE..IO_BASE + 0x400).contains(&a);
         let mut val = 0u64;
         let mut any_unmapped = false;
@@ -768,11 +773,24 @@ impl GbaPlatform {
                 None,
             );
         }
-        val
+        let rot = match width {
+            Width::W32 => ((raw_a & 3) * 8) as u32,
+            Width::W16 => ((raw_a & 1) * 8) as u32,
+            _ => 0,
+        };
+        if rot != 0 {
+            (val as u32).rotate_right(rot) as u64
+        } else {
+            val
+        }
     }
 
     pub fn write_mem(&mut self, guest_pc: u64, addr: u64, width: Width, val: u64) {
-        let a = addr & 0xFFFF_FFFF;
+        let a = match width {
+            Width::W32 => (addr & 0xFFFF_FFFF) & !3,
+            Width::W16 => (addr & 0xFFFF_FFFF) & !1,
+            _ => addr & 0xFFFF_FFFF,
+        };
         let bytes = val.to_le_bytes();
 
         if (IO_BASE..IO_BASE + 0x400).contains(&a) {
@@ -1036,6 +1054,7 @@ impl GbaPlatform {
         let word_32 = (cnt_h & 0x0400) != 0;
         let step = if word_32 { 4i64 } else { 2i64 };
         let w = if word_32 { Width::W32 } else { Width::W16 };
+        let align_mask = if word_32 { !3u64 } else { !1u64 };
         let dst_ctrl = (cnt_h >> 5) & 3;
         let src_ctrl = (cnt_h >> 7) & 3;
         let src_delta = match src_ctrl {
@@ -1051,7 +1070,7 @@ impl GbaPlatform {
         let mut s_addr = self.dma_sad_cur[ch] as u64;
         let mut d_addr = self.dma_dad_cur[ch] as u64;
         for _ in 0..count {
-            let v = self.read_mem(0, s_addr, w);
+            let v = self.read_mem(0, s_addr & align_mask, w);
             self.write_mem(0, d_addr, w, v);
             s_addr = (s_addr as i64).wrapping_add(src_delta) as u32 as u64;
             d_addr = (d_addr as i64).wrapping_add(dst_delta) as u32 as u64;
@@ -1173,11 +1192,11 @@ impl GbaPlatform {
         for _ in 0..count {
             let orig_x = self.read_u32_pure(src) as i32;
             let orig_y = self.read_u32_pure(src + 4) as i32;
-            let disp_x = self.read_mem(guest_pc, src + 8, Width::W16) as u16 as i16 as i32;
-            let disp_y = self.read_mem(guest_pc, src + 10, Width::W16) as u16 as i16 as i32;
-            let sx = self.read_mem(guest_pc, src + 12, Width::W16) as u16 as i16 as i32;
-            let sy = self.read_mem(guest_pc, src + 14, Width::W16) as u16 as i16 as i32;
-            let angle = self.read_mem(guest_pc, src + 16, Width::W16) as u16;
+            let disp_x = self.read_mem(guest_pc, (src + 8) & !1, Width::W16) as u16 as i16 as i32;
+            let disp_y = self.read_mem(guest_pc, (src + 10) & !1, Width::W16) as u16 as i16 as i32;
+            let sx = self.read_mem(guest_pc, (src + 12) & !1, Width::W16) as u16 as i16 as i32;
+            let sy = self.read_mem(guest_pc, (src + 14) & !1, Width::W16) as u16 as i16 as i32;
+            let angle = self.read_mem(guest_pc, (src + 16) & !1, Width::W16) as u16;
             let s = sin_q14(angle);
             let c = cos_q14(angle);
             let pa = (c * sx) >> 14;
@@ -1200,9 +1219,9 @@ impl GbaPlatform {
     fn swi_obj_affine_set(&mut self, guest_pc: u64, mut src: u64, mut dst: u64, count: u32, stride: u32) {
         let step = stride as u64;
         for _ in 0..count {
-            let sx = self.read_mem(guest_pc, src, Width::W16) as u16 as i16 as i32;
-            let sy = self.read_mem(guest_pc, src + 2, Width::W16) as u16 as i16 as i32;
-            let angle = self.read_mem(guest_pc, src + 4, Width::W16) as u16;
+            let sx = self.read_mem(guest_pc, src & !1, Width::W16) as u16 as i16 as i32;
+            let sy = self.read_mem(guest_pc, (src + 2) & !1, Width::W16) as u16 as i16 as i32;
+            let angle = self.read_mem(guest_pc, (src + 4) & !1, Width::W16) as u16;
             let s = sin_q14(angle);
             let c = cos_q14(angle);
             let pa = (c * sx) >> 14;
@@ -1403,9 +1422,10 @@ impl GbaPlatform {
                     Width::W16
                 };
                 let step = w.bytes() as u64;
-                let fill = if fixed { self.read_mem(guest_pc, src, w) } else { 0 };
+                let align_mask = if w == Width::W32 { !3u64 } else { !1u64 };
+                let fill = if fixed { self.read_mem(guest_pc, src & align_mask, w) } else { 0 };
                 for i in 0..count {
-                    let val = if fixed { fill } else { self.read_mem(guest_pc, src + i * step, w) };
+                    let val = if fixed { fill } else { self.read_mem(guest_pc, (src + i * step) & align_mask, w) };
                     self.write_mem(guest_pc, dst + i * step, w, val);
                 }
                 self.record_event("swi", masked as u64, gba_swi_hint(masked), Some(count));

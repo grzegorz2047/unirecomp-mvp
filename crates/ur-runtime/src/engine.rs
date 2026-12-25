@@ -748,11 +748,23 @@ fn execute_block(
                         *tr_len += 1;
                     }
                     let val = if *signed {
-                        sign_extend(raw, *width) as u64
+                        let ext_w = if cpu.arch == Arch::Arm7Tdmi && *width == Width::W16 && (a & 1) != 0 {
+                            Width::W8
+                        } else {
+                            *width
+                        };
+                        sign_extend(raw, ext_w) as u64
                     } else {
                         raw
                     };
-                    cpu.write_reg(*dst, if *signed { Width::W64 } else { *width }, val);
+                    let write_w = if *signed {
+                        Width::W64
+                    } else if cpu.arch == Arch::Arm7Tdmi {
+                        Width::W32
+                    } else {
+                        *width
+                    };
+                    cpu.write_reg(*dst, write_w, val);
                 }
                 IrOp::Store { addr, src, width } => {
                     let a = cpu.read_reg(*addr);

@@ -213,7 +213,8 @@ pub fn verify_aot_against_interpreter(
     let (interp, _) = run_target(target, cfg)?;
     let interp_ms = t_interp.elapsed().as_millis();
 
-    let mut cmd = Command::new(binary_path);
+    let abs_bin = std::fs::canonicalize(binary_path).unwrap_or_else(|_| binary_path.to_path_buf());
+    let mut cmd = Command::new(&abs_bin);
     cmd.arg("--json")
         .arg("--max-steps")
         .arg(cfg.max_steps.to_string())
@@ -222,7 +223,7 @@ pub fn verify_aot_against_interpreter(
     if cfg.strict {
         cmd.arg("--strict");
     }
-    if let Some(parent) = binary_path.parent() {
+    if let Some(parent) = abs_bin.parent() {
         if !parent.as_os_str().is_empty() {
             cmd.current_dir(parent);
         }

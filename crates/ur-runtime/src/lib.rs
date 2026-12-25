@@ -3,7 +3,10 @@ pub mod engine;
 pub mod platform;
 pub mod trap;
 
-pub use engine::{lift_target_cfg, run_target, FramebufferSummary, RunConfig, RunReport, TraceEntry};
+pub use engine::{
+    lift_target_cfg, run_target, run_target_with_trace, FramebufferSummary, RunConfig, RunReport,
+    TraceEntry,
+};
 pub use trap::{PlatformEvent, ShimTrap, TrapKind};
 
 #[cfg(test)]
@@ -24,9 +27,9 @@ mod tests {
         // 2. GBA Trap demo
         let trap_gba = load_demo_trap_gba().unwrap();
         let (trap_rep, _) = run_target(&trap_gba, &RunConfig::default()).unwrap();
-        assert!(trap_rep.traps.iter().any(|t| t.address_or_id == 0x0400_0082));
-        assert!(trap_rep.traps.iter().any(|t| t.address_or_id == 0x0400_00A0));
-        assert!(trap_rep.traps.iter().any(|t| t.address_or_id == 0x1F));
+        assert!(trap_rep.traps.iter().any(|t| t.address_or_id == 0x0400_0140));
+        assert!(trap_rep.traps.iter().any(|t| t.address_or_id == 0x0400_0150));
+        assert!(trap_rep.traps.iter().any(|t| t.address_or_id == 0x25));
 
         // 3. Unencrypted PKG (Orbis-ABI eboot.bin)
         let pkg = load_demo_homebrew_pkg().unwrap();
@@ -52,5 +55,219 @@ mod tests {
         let c_fb = c_fb.expect("crt0 framebuffer");
         assert!(c_fb.non_black_pixel_count() > 30_000);
         assert!(c_fb.unique_color_count() >= 4);
+    }
+
+    #[test]
+    fn gba_timers_cascade_irq_and_vcount_irq() {
+        use crate::cpu::CpuState;
+        use crate::platform::gba::{gba_step_irq_hook, GbaPlatform, BIOS_IRQ_RET};
+        use ur_ir::{Arch, Width};
+
+        let mut gba = GbaPlatform::new(vec![0u8; 256]);
+        // Install dummy IRQ vector
+        gba.write_mem(0, 0x0300_7FFC, Width::W32, 0x0300_1000);
+        // Enable VCount (bit 2) + Timer 1 (bit 4) + Timer 3 (bit 6) in IE and IME=1
+        gba.write_mem(0, 0x0400_0200, Width::W16, 0x0054);
+        gba.write_mem(0, 0x0400_0208, Width::W16, 1);
+
+        // Atomic 32-bit write to TM0CNT_L: reload = 0xFFFF, ctrl = 0x0080 (enable, /1)
+        gba.write_mem(0, 0x0400_0100, Width::W32, 0x0080_FFFF);
+        // TM1CNT_L: reload = 0xFFFE, ctrl = 0x00C4 (enable, IRQ, cascade from TM0)
+        gba.write_mem(0, 0x0400_0104, Width::W32, 0x00C4_FFFE);
+        // TM3CNT_L: reload = 0x0000, ctrl = 0x0083 (enable, /1024)
+        gba.write_mem(0, 0x0400_010C, Width::W32, 0x0083_0000);
+
+        // 1 step = 16 cycles -> TM0 overflows 16 times -> TM1 overflows 8 times (sets IF bit 4 = 0x10)
+        gba.tick(1);
+        assert!((gba.io[0x202] & 0x10) != 0, "expected Timer 1 cascade IRQ flag");
+        // Verify TM3 advanced after 128 steps (2048 cycles / 1024 = 2)
+        gba.tick(127);
+        let tm3 = gba.read_mem(0, 0x0400_010C, Width::W16);
+        assert_eq!(tm3, 2, "expected TM3 counter == 2 after 2048 cycles");
+
+        // Configure DISPSTAT LYC=3 and VCount IRQ enable (bit 5 = 0x20)
+        gba.write_mem(0, 0x0400_0004, Width::W16, (3 << 8) | 0x20);
+        // Advance to scanline 3 (step_accum = 192, currently 128 -> +64)
+        gba.tick(64);
+        assert_eq!(gba.vcount, 3);
+        assert!((gba.io[0x04] & 0x04) != 0, "LYC match flag must be set");
+        assert!((gba.io[0x202] & 0x04) != 0, "VCount IRQ flag must be set");
+        assert!(gba.has_pending_irq());
+
+        let mut cpu = CpuState::new(Arch::Arm7Tdmi, 0x0800_0010);
+        gba_step_irq_hook(&mut gba, &mut cpu);
+        assert_eq!(cpu.pc, 0x0300_1000);
+        assert_eq!(cpu.gpr[14], BIOS_IRQ_RET);
+        assert_eq!(cpu.cpsr_mode, 0x12);
+    }
+
+    #[test]
+    fn gba_sio_rcnt_audio_and_flash128k() {
+        use crate::platform::gba::GbaPlatform;
+        use ur_ir::Width;
+
+        let mut gba = GbaPlatform::new(vec![0u8; 256]);
+        // SOUNDBIAS defaults to 0x0200
+        assert_eq!(gba.read_mem(0, 0x0400_0088, Width::W16), 0x0200);
+        // Audio MMIO writes produce zero traps
+        gba.write_mem(0, 0x0400_0084, Width::W16, 0x008F);
+        gba.write_mem(0, 0x0400_0082, Width::W16, 0xA90E);
+        gba.write_mem(0, 0x0400_00A0, Width::W32, 0x1234_5678);
+        gba.write_mem(0, 0x0400_00A4, Width::W32, 0x9ABC_DEF0);
+        gba.write_mem(0, 0x0400_0134, Width::W16, 0x0100);
+        // SIO disconnected transfer with IRQ enable (bit 14 = 0x4000, Start bit 7 = 0x0080)
+        gba.write_mem(0, 0x0400_0128, Width::W16, 0x4080);
+        assert_eq!(gba.io[0x128] & 0x80, 0, "SIO start bit must auto-clear");
+        assert_eq!(gba.read_mem(0, 0x0400_0120, Width::W32), 0xFFFF_FFFF);
+        assert!((gba.io[0x202] & 0x80) != 0, "Serial IRQ flag must be set");
+        assert!(gba.traps.is_empty(), "unexpected traps: {:?}", gba.traps);
+
+        // Flash 128 KB JEDEC ID (Sanyo 0x1362)
+        gba.write_mem(0, 0x0E00_5555, Width::W8, 0xAA);
+        gba.write_mem(0, 0x0E00_2AAA, Width::W8, 0x55);
+        gba.write_mem(0, 0x0E00_5555, Width::W8, 0x90);
+        assert_eq!(gba.read_mem(0, 0x0E00_0000, Width::W8), 0x62);
+        assert_eq!(gba.read_mem(0, 0x0E00_0001, Width::W8), 0x13);
+        gba.write_mem(0, 0x0E00_5555, Width::W8, 0xAA);
+        gba.write_mem(0, 0x0E00_2AAA, Width::W8, 0x55);
+        gba.write_mem(0, 0x0E00_5555, Width::W8, 0xF0);
+
+        // Write byte in bank 0, switch to bank 1, write different byte, verify isolation
+        gba.write_mem(0, 0x0E00_5555, Width::W8, 0xAA);
+        gba.write_mem(0, 0x0E00_2AAA, Width::W8, 0x55);
+        gba.write_mem(0, 0x0E00_5555, Width::W8, 0xA0);
+        gba.write_mem(0, 0x0E00_0010, Width::W8, 0x5A);
+        assert_eq!(gba.read_mem(0, 0x0E00_0010, Width::W8), 0x5A);
+
+        gba.write_mem(0, 0x0E00_5555, Width::W8, 0xAA);
+        gba.write_mem(0, 0x0E00_2AAA, Width::W8, 0x55);
+        gba.write_mem(0, 0x0E00_5555, Width::W8, 0xB0);
+        gba.write_mem(0, 0x0E00_0000, Width::W8, 1);
+        assert_eq!(gba.read_mem(0, 0x0E00_0010, Width::W8), 0xFF);
+        gba.write_mem(0, 0x0E00_5555, Width::W8, 0xAA);
+        gba.write_mem(0, 0x0E00_2AAA, Width::W8, 0x55);
+        gba.write_mem(0, 0x0E00_5555, Width::W8, 0xA0);
+        gba.write_mem(0, 0x0E00_0010, Width::W8, 0xC3);
+        assert_eq!(gba.read_mem(0, 0x0E00_0010, Width::W8), 0xC3);
+
+        // 4 KB sector erase on bank 1 resets byte to 0xFF
+        gba.write_mem(0, 0x0E00_5555, Width::W8, 0xAA);
+        gba.write_mem(0, 0x0E00_2AAA, Width::W8, 0x55);
+        gba.write_mem(0, 0x0E00_5555, Width::W8, 0x80);
+        gba.write_mem(0, 0x0E00_5555, Width::W8, 0xAA);
+        gba.write_mem(0, 0x0E00_2AAA, Width::W8, 0x55);
+        gba.write_mem(0, 0x0E00_0000, Width::W8, 0x30);
+        assert_eq!(gba.read_mem(0, 0x0E00_0010, Width::W8), 0xFF);
+    }
+
+    #[test]
+    fn gba_extra_swis_and_ppu_mode1_fade() {
+        use crate::cpu::CpuState;
+        use crate::platform::gba::GbaPlatform;
+        use ur_ir::{Arch, Width};
+
+        let mut gba = GbaPlatform::new(vec![0u8; 256]);
+        let mut cpu = CpuState::new(Arch::Arm7Tdmi, 0x0800_0000);
+
+        // ARM high-byte SWI 0x050000 (VBlankIntrWait)
+        gba.handle_swi(0x0800_0000, 0x05_0000, &mut cpu, 2);
+        assert_eq!(gba.frames_presented, 1);
+
+        // SoundBias(0) and SoundBias(1)
+        cpu.gpr[0] = 0;
+        gba.handle_swi(0x0800_0000, 0x19, &mut cpu, 2);
+        assert_eq!(gba.read_mem(0, 0x0400_0088, Width::W16), 0x0000);
+        cpu.gpr[0] = 1;
+        gba.handle_swi(0x0800_0000, 0x19, &mut cpu, 2);
+        assert_eq!(gba.read_mem(0, 0x0400_0088, Width::W16), 0x0200);
+
+        // BgAffineSet (SWI 0x0E): identity scale 0x0100, angle 0
+        let src = 0x0200_0000u64;
+        let dst = 0x0200_0100u64;
+        gba.write_mem(0, src, Width::W32, 0x1000);     // orig_x = 16.0
+        gba.write_mem(0, src + 4, Width::W32, 0x0800); // orig_y = 8.0
+        gba.write_mem(0, src + 8, Width::W16, 4);      // disp_x = 4
+        gba.write_mem(0, src + 10, Width::W16, 2);     // disp_y = 2
+        gba.write_mem(0, src + 12, Width::W16, 0x0100);
+        gba.write_mem(0, src + 14, Width::W16, 0x0100);
+        gba.write_mem(0, src + 16, Width::W16, 0);
+        cpu.gpr[0] = src;
+        cpu.gpr[1] = dst;
+        cpu.gpr[2] = 1;
+        gba.handle_swi(0x0800_0000, 0x0E, &mut cpu, 2);
+        assert_eq!(gba.read_mem(0, dst, Width::W16), 0x0100);     // pa
+        assert_eq!(gba.read_mem(0, dst + 6, Width::W16), 0x0100); // pd
+        assert_eq!(gba.read_mem(0, dst + 8, Width::W32), 0x0C00); // 16.0 - 4.0
+        assert_eq!(gba.read_mem(0, dst + 12, Width::W32), 0x0600); // 8.0 - 2.0
+
+        // ObjAffineSet (SWI 0x0F): stride = 8
+        let osrc = 0x0200_0200u64;
+        let odst = 0x0200_0300u64;
+        gba.write_mem(0, osrc, Width::W16, 0x0200);
+        gba.write_mem(0, osrc + 2, Width::W16, 0x0200);
+        gba.write_mem(0, osrc + 4, Width::W16, 0x4000); // 90 deg: cos=0, sin=1
+        cpu.gpr[0] = osrc;
+        cpu.gpr[1] = odst;
+        cpu.gpr[2] = 1;
+        cpu.gpr[3] = 8;
+        gba.handle_swi(0x0800_0000, 0x0F, &mut cpu, 2);
+        assert_eq!(gba.read_mem(0, odst, Width::W16), 0);
+        assert_eq!(gba.read_mem(0, odst + 8, Width::W16) as u16 as i16, -0x0200);
+        assert_eq!(gba.read_mem(0, odst + 16, Width::W16) as u16 as i16, 0x0200);
+        assert_eq!(gba.read_mem(0, odst + 24, Width::W16), 0);
+
+        // BitUnPack (SWI 0x10): 1bpp -> 4bpp with data offset 1 on non-zero bits
+        let bsrc = 0x0200_0400u64;
+        let bdst = 0x0200_0500u64;
+        let binfo = 0x0200_0600u64;
+        gba.write_mem(0, bsrc, Width::W8, 0b0000_0101);
+        gba.write_mem(0, binfo, Width::W16, 1);
+        gba.write_mem(0, binfo + 2, Width::W8, 1);
+        gba.write_mem(0, binfo + 3, Width::W8, 4);
+        gba.write_mem(0, binfo + 4, Width::W32, 1);
+        cpu.gpr[0] = bsrc;
+        cpu.gpr[1] = bdst;
+        cpu.gpr[2] = binfo;
+        gba.handle_swi(0x0800_0000, 0x10, &mut cpu, 2);
+        assert_eq!(gba.read_mem(0, bdst, Width::W32), 0x0000_0202);
+
+        // MidiKey2Freq (SWI 0x1F): mk=180 -> base, mk=168 -> base/2
+        let wptr = 0x0200_0700u64;
+        gba.write_mem(0, wptr + 4, Width::W32, 44_100);
+        cpu.gpr[0] = wptr;
+        cpu.gpr[1] = 180;
+        cpu.gpr[2] = 0;
+        gba.handle_swi(0x0800_0000, 0x1F, &mut cpu, 2);
+        assert_eq!(cpu.gpr[0], 44_100);
+        cpu.gpr[0] = wptr;
+        cpu.gpr[1] = 168;
+        cpu.gpr[2] = 0;
+        gba.handle_swi(0x0800_0000, 0x1F, &mut cpu, 2);
+        assert_eq!(cpu.gpr[0], 22_050);
+
+        // Forced Blank renders pure white
+        gba.write_mem(0, 0x0400_0000, Width::W16, 0x0080);
+        let blank_fb = gba.render_framebuffer();
+        assert_eq!(blank_fb.non_black_pixel_count(), 240 * 160);
+        assert_eq!(blank_fb.unique_color_count(), 1);
+
+        // Mode 1 affine BG2 + BLDY brighten fade
+        gba.pal[2] = 0x1F; // color index 1 = red
+        gba.pal[3] = 0x00;
+        gba.vram[0x40] = 1; // tile 1 pixel (0,0) = color 1
+        gba.vram[0x0800] = 1; // screen base 1 tile (0,0) = tile 1
+        gba.write_mem(0, 0x0400_000C, Width::W16, 0x0100); // BG2CNT screen base 1
+        gba.write_mem(0, 0x0400_0020, Width::W16, 0x0100); // PA = 1.0
+        gba.write_mem(0, 0x0400_0026, Width::W16, 0x0100); // PD = 1.0
+        gba.write_mem(0, 0x0400_0000, Width::W16, 0x0401); // Mode 1 + BG2
+        let m1_fb = gba.render_framebuffer();
+        assert_eq!(m1_fb.rgb[0], 255);
+        assert_eq!(m1_fb.rgb[1], 0);
+        // Darken fade (effect=3, target BG2 bit 2 = 0x00C4, EVY=16)
+        gba.write_mem(0, 0x0400_0050, Width::W16, 0x00C4);
+        gba.write_mem(0, 0x0400_0054, Width::W16, 16);
+        let faded_fb = gba.render_framebuffer();
+        assert_eq!(faded_fb.non_black_pixel_count(), 0);
+        assert!(gba.traps.is_empty(), "unexpected traps: {:?}", gba.traps);
     }
 }

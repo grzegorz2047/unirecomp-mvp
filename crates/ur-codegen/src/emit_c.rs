@@ -1,7 +1,6 @@
 //! Emit portable ISO C11 source files (`recomp.c`, `ur_aot_rt.h`, `recomp_manifest.json`) from UniIR.
 
 use crate::runtime_c::UR_AOT_RT_H;
-use std::collections::BTreeSet;
 use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -38,6 +37,7 @@ pub struct RecompileOptions {
     pub cc: Option<String>,
     pub abi_override: Option<String>,
     pub embed_limit_bytes: usize,
+    pub trace_guided: bool,
 }
 
 impl Default for RecompileOptions {
@@ -50,6 +50,7 @@ impl Default for RecompileOptions {
             cc: None,
             abi_override: None,
             embed_limit_bytes: DEFAULT_EMBED_LIMIT,
+            trace_guided: false,
         }
     }
 }
@@ -208,18 +209,23 @@ fn generate_c_source(
         let _ = writeln!(out, "static const size_t UR_SEGMENT_COUNT = {};\n", seg_defs.len());
     }
 
-    // Collect block leaders so overlapping blocks from static CFG split cleanly.
-    let leaders: BTreeSet<u64> = program.blocks.keys().copied().collect();
+    let bus_ty = if is_gba { "UrGba" } else { "UrPosix" };
+    let bus_var = if is_gba { "gba" } else { "posix" };
     let mut blocks_emitted = 0usize;
     let mut insns_emitted = 0usize;
     let mut unimpl_emitted = 0usize;
 
-    let bus_var = if is_gba { "gba" } else { "posix" };
+    for block in program.blocks.values() {
+        let (emitted_count, unimpl_count) =
+            emit_block_fn(&mut out, block, program.arch, is_gba, bus_ty, bus_var);
+        blocks_emitted += 1;
+        insns_emitted += emitted_count;
+        unimpl_emitted += unimpl_count;
+    }
+
     let _ = writeln!(
         out,
-        "static uint64_t ur_run_aot({} *{}, UrCpu *cpu, uint64_t max_steps, uint32_t max_frames, bool strict) {{",
-        if is_gba { "UrGba" } else { "UrPosix" },
-        bus_var
+        "static uint64_t ur_run_aot({bus_ty} *{bus_var}, UrCpu *cpu, uint64_t max_steps, uint32_t max_frames, bool strict) {{"
     );
     if !is_gba {
         let _ = writeln!(out, "    (void)max_frames;");
@@ -237,11 +243,13 @@ fn generate_c_source(
     let _ = writeln!(out, "        switch (cpu->pc) {{");
 
     for block in program.blocks.values() {
-        let (emitted_count, unimpl_count) =
-            emit_block(&mut out, block, &leaders, program.arch, is_gba);
-        blocks_emitted += 1;
-        insns_emitted += emitted_count;
-        unimpl_emitted += unimpl_count;
+        let _ = writeln!(out, "            case 0x{:x}ULL:", block.start_addr);
+        let _ = writeln!(
+            out,
+            "                ur_blk_{:016x}({bus_var}, cpu, &steps, &block_steps, max_steps, max_frames);",
+            block.start_addr
+        );
+        let _ = writeln!(out, "                break;");
     }
 
     let _ = writeln!(out, "            default:");
@@ -253,7 +261,6 @@ fn generate_c_source(
     let _ = writeln!(out, "                cpu->halt_reason = \"no lifted AOT block at target PC\";");
     let _ = writeln!(out, "                break;");
     let _ = writeln!(out, "        }}");
-    let _ = writeln!(out, "ur_after_block:");
     if is_gba {
         let _ = writeln!(out, "        ur_gba_tick(gba, block_steps);");
     }
@@ -369,27 +376,36 @@ fn emit_byte_array(out: &mut String, name: &str, bytes: &[u8]) {
     let _ = writeln!(out, "}};\n");
 }
 
-fn emit_block(
+fn emit_block_fn(
     out: &mut String,
     block: &IrBlock,
-    leaders: &BTreeSet<u64>,
     arch: Arch,
     is_gba: bool,
+    bus_ty: &str,
+    bus_var: &str,
 ) -> (usize, usize) {
-    let _ = writeln!(out, "            case 0x{:x}ULL: {{", block.start_addr);
+    let _ = writeln!(
+        out,
+        "static void ur_blk_{:016x}({bus_ty} *{bus_var}, UrCpu *cpu, uint64_t *p_steps, uint64_t *p_bsteps, uint64_t max_steps, uint32_t max_frames) {{",
+        block.start_addr
+    );
+    let _ = writeln!(out, "    (void){bus_var}; (void)max_frames;");
+    if block.guest_insns.is_empty() {
+        let _ = writeln!(out, "    (void)p_steps; (void)p_bsteps; (void)max_steps;");
+    }
     let mut emitted = 0usize;
     let mut unimpl = 0usize;
     let mut fell_through_to = Some(block.end_addr);
 
-    for (gi_idx, gi) in block.guest_insns.iter().enumerate() {
-        // Leader-based split: stop before another block's start address (after first insn).
-        if gi_idx > 0 && leaders.contains(&gi.addr) {
-            fell_through_to = Some(gi.addr);
-            break;
-        }
+    for gi in &block.guest_insns {
         emitted += 1;
-        let _ = writeln!(out, "                if (steps >= max_steps) goto ur_after_block;");
-        let _ = writeln!(out, "                steps++; block_steps++; cpu->pc = 0x{:x}ULL; /* {} */", gi.addr, sanitize_comment(&gi.disasm));
+        let _ = writeln!(out, "    if (*p_steps >= max_steps) goto ur_blk_done;");
+        let _ = writeln!(
+            out,
+            "    (*p_steps)++; (*p_bsteps)++; cpu->pc = 0x{:x}ULL; /* {} */",
+            gi.addr,
+            sanitize_comment(&gi.disasm)
+        );
 
         let ops = &block.ops[gi.ir_start..gi.ir_start + gi.ir_len];
         let mut idx = 0usize;
@@ -398,17 +414,17 @@ fn emit_block(
             idx += 1;
             match op {
                 IrOp::CondGuard { cond, skip_ops } => {
-                    let _ = writeln!(out, "                if (ur_eval_cond(cpu, {})) {{", cond_c(*cond));
+                    let _ = writeln!(out, "    if (ur_eval_cond(cpu, {})) {{", cond_c(*cond));
                     let end = (idx + *skip_ops).min(ops.len());
                     while idx < end {
-                        let inner_unimpl = emit_op(out, &ops[idx], gi.addr, arch, is_gba, "                    ");
+                        let inner_unimpl = emit_op(out, &ops[idx], gi.addr, arch, is_gba, "        ");
                         if inner_unimpl { unimpl += 1; }
                         idx += 1;
                     }
-                    let _ = writeln!(out, "                }}");
+                    let _ = writeln!(out, "    }}");
                 }
                 other => {
-                    let is_u = emit_op(out, other, gi.addr, arch, is_gba, "                ");
+                    let is_u = emit_op(out, other, gi.addr, arch, is_gba, "    ");
                     if is_u { unimpl += 1; }
                     if matches!(other, IrOp::Branch { cond: Cond::Al, .. } | IrOp::Syscall { .. } | IrOp::Halt { .. } | IrOp::Unimplemented { .. }) {
                         fell_through_to = None;
@@ -419,10 +435,12 @@ fn emit_block(
     }
 
     if let Some(next_pc) = fell_through_to {
-        let _ = writeln!(out, "                cpu->pc = 0x{next_pc:x}ULL;");
+        let _ = writeln!(out, "    cpu->pc = 0x{next_pc:x}ULL;");
     }
-    let _ = writeln!(out, "                goto ur_after_block;");
-    let _ = writeln!(out, "            }}");
+    let _ = writeln!(out, "    goto ur_blk_done;");
+    let _ = writeln!(out, "ur_blk_done:");
+    let _ = writeln!(out, "    return;");
+    let _ = writeln!(out, "}}\n");
     (emitted, unimpl)
 }
 
@@ -513,7 +531,7 @@ fn emit_op(out: &mut String, op: &IrOp, insn_addr: u64, _arch: Arch, is_gba: boo
                 let _ = writeln!(out, "{indent}    next_pc &= ~1ULL;");
             }
             let _ = writeln!(out, "{indent}    cpu->pc = next_pc;");
-            let _ = writeln!(out, "{indent}    goto ur_after_block;");
+            let _ = writeln!(out, "{indent}    goto ur_blk_done;");
             let _ = writeln!(out, "{indent}}}");
             false
         }
@@ -528,7 +546,7 @@ fn emit_op(out: &mut String, op: &IrOp, insn_addr: u64, _arch: Arch, is_gba: boo
                 let _ = writeln!(out, "{indent}ur_posix_syscall(posix, 0x{insn_addr:x}ULL, {id_expr}, cpu);");
             }
             let _ = writeln!(out, "{indent}cpu->pc = 0x{ret_addr:x}ULL;");
-            let _ = writeln!(out, "{indent}goto ur_after_block;");
+            let _ = writeln!(out, "{indent}goto ur_blk_done;");
             false
         }
         IrOp::ReadPsr { dst, spsr } => {
@@ -551,7 +569,7 @@ fn emit_op(out: &mut String, op: &IrOp, insn_addr: u64, _arch: Arch, is_gba: boo
         IrOp::Halt { reason } => {
             let _ = writeln!(out, "{indent}cpu->halted = true;");
             let _ = writeln!(out, "{indent}cpu->halt_reason = \"{}\";", escape_c_str(reason));
-            let _ = writeln!(out, "{indent}goto ur_after_block;");
+            let _ = writeln!(out, "{indent}goto ur_blk_done;");
             false
         }
         IrOp::Unimplemented { addr, reason, .. } => {
@@ -561,7 +579,7 @@ fn emit_op(out: &mut String, op: &IrOp, insn_addr: u64, _arch: Arch, is_gba: boo
                 "{indent}ur_record_unimpl_opcode(cpu, &{bus}->traps, 0x{addr:x}ULL, \"{}\");",
                 escape_c_str(reason)
             );
-            let _ = writeln!(out, "{indent}goto ur_after_block;");
+            let _ = writeln!(out, "{indent}goto ur_blk_done;");
             true
         }
     }

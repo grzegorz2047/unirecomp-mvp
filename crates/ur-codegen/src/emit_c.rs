@@ -309,13 +309,13 @@ fn generate_c_source(
         let _ = writeln!(out, "    if (args.json) {{");
         let _ = writeln!(
             out,
-            "        ur_print_report_json(\"{}\", \"{abi_str}\", steps, gba.frames_presented, &cpu, ram_sha, NULL, 0u, &fb, &gba.traps);",
+            "        ur_print_report_json(\"{}\", \"{abi_str}\", steps, gba.frames_presented, gba.vblank_frames, &cpu, ram_sha, NULL, 0u, &fb, &gba.traps);",
             program.arch.as_str()
         );
         let _ = writeln!(out, "    }} else {{");
         let _ = writeln!(
             out,
-            "        printf(\"UniRecomp AOT ({}) steps=%llu frames=%u traps=%zu fb_sha=%s\\n\", (unsigned long long)steps, gba.frames_presented, gba.traps.len, fb.sha256);",
+            "        printf(\"UniRecomp AOT ({}) steps=%llu vblank_frames=%u vblank_intr_wait=%u traps=%zu fb_sha=%s\\n\", (unsigned long long)steps, gba.vblank_frames, gba.frames_presented, gba.traps.len, fb.sha256);",
             program.arch.as_str()
         );
         let _ = writeln!(out, "    }}");
@@ -344,7 +344,7 @@ fn generate_c_source(
         let _ = writeln!(out, "    if (args.json) {{");
         let _ = writeln!(
             out,
-            "        ur_print_report_json(\"{}\", \"{abi_str}\", steps, frames, &cpu, ram_sha, posix.stdout_buf, posix.stdout_len, posix.has_fb ? &posix.fb : NULL, &posix.traps);",
+            "        ur_print_report_json(\"{}\", \"{abi_str}\", steps, frames, 0u, &cpu, ram_sha, posix.stdout_buf, posix.stdout_len, posix.has_fb ? &posix.fb : NULL, &posix.traps);",
             program.arch.as_str()
         );
         let _ = writeln!(out, "    }} else {{");

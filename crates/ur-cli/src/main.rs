@@ -76,11 +76,12 @@ USAGE:
   unirecomp lift <path> [--max-insns N] [--format text|json]
   unirecomp run <path> [--jit] [--max-steps N] [--max-frames N] [--out-fb out.bmp] [--report report.json] [--trace N] [--strict] [--enable-test-traps] [--abi linux|orbis]
   unirecomp recompile <path> --out-dir <DIR> [--build] [--verify] [--trace-guided] [--trace-steps N] [--backend auto|c11|jit] [--cc <COMPILER>] [--max-insns N] [--max-steps N] [--max-frames N] [--enable-test-traps] [--abi linux|orbis] [--json]
-  unirecomp diagnose --all --out-dir <DIR> [--with-aot] [--trace-steps N] [--cc <COMPILER>] [--max-insns N] [--max-steps N] [--max-frames N] [--enable-test-traps] [--json]
-  unirecomp diagnose <path> [--out-dir <DIR>] [--with-aot] [--trace-steps N] [--cc <COMPILER>] [--max-insns N] [--max-steps N] [--max-frames N] [--enable-test-traps] [--abi linux|orbis] [--json]
+  unirecomp diagnose --all --out-dir <DIR> [--with-aot] [--shareable] [--trace-steps N] [--cc <COMPILER>] [--max-insns N] [--max-steps N] [--max-frames N] [--enable-test-traps] [--json]
+  unirecomp diagnose <path> [--out-dir <DIR>] [--with-aot] [--shareable] [--trace-steps N] [--cc <COMPILER>] [--max-insns N] [--max-steps N] [--max-frames N] [--enable-test-traps] [--abi linux|orbis] [--json]
   unirecomp review <path> [alias for diagnose; also supports --out-bundle, --out-prompt, --endpoint, --model, --api-key, --out-review]
   unirecomp selftest [--out-dir DIR] [--json]
   unirecomp extract-fixtures <DIR>
+  (default --max-steps is 20000000)
 
 SUPPORTED INPUTS:
   .gba                 Clean-room / homebrew Game Boy Advance ROM (ARM7TDMI LLE + BIOS HLE)
@@ -268,9 +269,12 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         report.abi
     );
     println!(
-        "Steps: {} | Blocks: {} | Frames: {} | Exit: {:?} ({})",
-        report.steps_executed, report.blocks_lifted, report.frames_rendered, report.exit_code, report.halt_reason
+        "Steps: {} | Blocks: {} | VBlank frames: {} | VBlankIntrWait: {} | Exit: {:?} ({})",
+        report.steps_executed, report.blocks_lifted, report.vblank_frames, report.vblank_intr_wait_calls, report.exit_code, report.halt_reason
     );
+    if let Some(sa) = &report.stop_analysis {
+        println!("Stop: {} ({}) — {}", sa.category.as_str(), sa.category.label_pl(), sa.summary);
+    }
     if !report.stdout.is_empty() {
         print!("Stdout:\n{}", report.stdout);
         if !report.stdout.ends_with('\n') {
@@ -442,6 +446,7 @@ struct DiagnoseOpts {
     ir_max_insns: usize,
     aot_max_insns: usize,
     with_aot: bool,
+    shareable: bool,
     trace_steps: Option<u64>,
     cc: Option<String>,
     run_cfg: RunConfig,
@@ -460,6 +465,7 @@ struct DiagnosedTarget {
 fn cmd_diagnose(args: &[String]) -> Result<(), String> {
     let run_all = args.iter().any(|a| a == "--all");
     let with_aot = args.iter().any(|a| a == "--with-aot");
+    let shareable = args.iter().any(|a| a == "--shareable");
     let as_json = args.iter().any(|a| a == "--json");
     let out_dir = parse_flag_value(args, "--out-dir").map(PathBuf::from);
     let cc = parse_flag_value(args, "--cc").map(|s| s.to_string());
@@ -489,6 +495,7 @@ fn cmd_diagnose(args: &[String]) -> Result<(), String> {
         ir_max_insns: user_max_insns.unwrap_or(200),
         aot_max_insns: user_max_insns.unwrap_or(2000),
         with_aot,
+        shareable,
         trace_steps,
         cc,
         run_cfg,
@@ -549,6 +556,7 @@ fn cmd_diagnose(args: &[String]) -> Result<(), String> {
                 ir_max_insns: opts.ir_max_insns,
                 aot_max_insns: opts.aot_max_insns,
                 with_aot: opts.with_aot,
+                shareable: opts.shareable,
                 trace_steps: opts.trace_steps,
                 cc: opts.cc.clone(),
                 run_cfg: target_run_cfg,
@@ -582,6 +590,7 @@ fn cmd_diagnose(args: &[String]) -> Result<(), String> {
             &jit_msg,
             &compilers,
             &entries,
+            opts.shareable,
         );
         let index_path = out_dir.join("INDEX.md");
         let summary_path = out_dir.join("summary.json");
@@ -691,10 +700,20 @@ fn diagnose_one_target(
     opts: &DiagnoseOpts,
 ) -> Result<DiagnosedTarget, String> {
     let ir = lift_target_cfg(target, opts.ir_max_insns).ok();
-    let (interp_report, interp_error, fb, _full_trace_prog) =
-        match run_target_with_trace(target, &opts.run_cfg) {
-            Ok((r, fb, tp)) => (Some(r), None, fb, Some(tp)),
-            Err(e) => (None, Some(e), None, None),
+    let diag_run_cfg = RunConfig {
+        capture_frame_snapshots: true,
+        ..opts.run_cfg.clone()
+    };
+    let (interp_report, interp_error, fb, frame_snapshots, _full_trace_prog) =
+        match ur_runtime::run_target_diagnostic(target, &diag_run_cfg) {
+            Ok(out) => (
+                Some(out.report),
+                None,
+                out.framebuffer,
+                out.frame_snapshots,
+                Some(out.trace_program),
+            ),
+            Err(e) => (None, Some(e), None, Vec::new(), None),
         };
     let (jit_report, jit_error) = if interp_report.is_some() {
         match run_target_jit(target, &opts.run_cfg) {
@@ -712,8 +731,18 @@ fn diagnose_one_target(
 
     if opts.with_aot {
         if let Some(ref ir_rep) = interp_report {
-            let aot_dir = if let Some(d) = out_dir {
-                d.join("aot")
+            let aot_dir = if !opts.shareable {
+                if let Some(d) = out_dir {
+                    d.join("aot")
+                } else {
+                    let safe: String = label
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                        .collect();
+                    let tmp = env::temp_dir().join(format!("unirecomp_diag_aot_{}_{safe}", process::id()));
+                    temp_aot_dir = Some(tmp.clone());
+                    tmp
+                }
             } else {
                 let safe: String = label
                     .chars()
@@ -791,18 +820,32 @@ fn diagnose_one_target(
         aot_diff: aot_diff.as_ref(),
         aot_error: aot_error.as_deref(),
         framebuffer: fb.as_ref(),
+        shareable: opts.shareable,
     });
 
     if let Some(d) = out_dir {
         fs::create_dir_all(d).map_err(|e| format!("failed to create {}: {e}", d.display()))?;
         write_text_file(&d.join("REPORT.md"), &bundle.prompt_md)?;
         write_text_file(&d.join("diagnostic_bundle.json"), &bundle.json.to_json_pretty())?;
-        if let Some(ref prog) = ir {
-            write_text_file(&d.join("lifted_ir.txt"), &prog.format_text())?;
-        }
-        if let Some(ref img) = fb {
-            img.write_bmp(&d.join("framebuffer.bmp"))
-                .map_err(|e| format!("failed writing BMP: {e}"))?;
+        if !opts.shareable {
+            if let Some(ref prog) = ir {
+                write_text_file(&d.join("lifted_ir.txt"), &prog.format_text())?;
+            }
+            if let Some(ref img) = fb {
+                img.write_bmp(&d.join("framebuffer.bmp"))
+                    .map_err(|e| format!("failed writing BMP: {e}"))?;
+            }
+            if !frame_snapshots.is_empty() {
+                let frames_dir = d.join("frames");
+                fs::create_dir_all(&frames_dir)
+                    .map_err(|e| format!("failed to create {}: {e}", frames_dir.display()))?;
+                for (cp, snap_img) in frame_snapshots.iter().take(6) {
+                    let fname = format!("frame_{:04}_step_{}.bmp", cp.vblank_frame, cp.step);
+                    snap_img
+                        .write_bmp(&frames_dir.join(fname))
+                        .map_err(|e| format!("failed writing frame checkpoint BMP: {e}"))?;
+                }
+            }
         }
     }
 
@@ -816,8 +859,8 @@ fn diagnose_one_target(
         fb_sha: interp_report
             .as_ref()
             .and_then(|r| r.framebuffer.as_ref().map(|f| f.sha256.clone())),
-        has_fb: fb.is_some(),
-        has_aot_c: aot_result.is_some() && out_dir.is_some(),
+        has_fb: !opts.shareable && fb.is_some(),
+        has_aot_c: !opts.shareable && aot_result.is_some() && out_dir.is_some(),
         bundle,
     })
 }

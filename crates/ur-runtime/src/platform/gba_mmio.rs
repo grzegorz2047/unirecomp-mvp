@@ -383,6 +383,72 @@ pub fn lookup_gba_mmio(off: u64) -> Option<&'static GbaMmioSpec> {
         .find(|spec| o >= spec.start && o <= spec.end)
 }
 
+/// Exact GBA MMIO sub-register name for diagnostic loop/read reporting.
+pub fn gba_io_register_name(addr: u64) -> &'static str {
+    if !(0x0400_0000..0x0400_0400).contains(&addr) {
+        return "Unknown GBA MMIO";
+    }
+    let off = addr - 0x0400_0000;
+    match off {
+        0x100..=0x101 => "TM0CNT_L",
+        0x102..=0x103 => "TM0CNT_H",
+        0x104..=0x105 => "TM1CNT_L",
+        0x106..=0x107 => "TM1CNT_H",
+        0x108..=0x109 => "TM2CNT_L",
+        0x10A..=0x10B => "TM2CNT_H",
+        0x10C..=0x10D => "TM3CNT_L",
+        0x10E..=0x10F => "TM3CNT_H",
+        0x0B0..=0x0DF => {
+            let ch = (off - 0x0B0) / 12;
+            let lane = (off - 0x0B0) % 12;
+            match (ch, lane) {
+                (0, 0..=3) => "DMA0SAD",
+                (0, 4..=7) => "DMA0DAD",
+                (0, 8..=9) => "DMA0CNT_L",
+                (0, 10..=11) => "DMA0CNT_H",
+                (1, 0..=3) => "DMA1SAD",
+                (1, 4..=7) => "DMA1DAD",
+                (1, 8..=9) => "DMA1CNT_L",
+                (1, 10..=11) => "DMA1CNT_H",
+                (2, 0..=3) => "DMA2SAD",
+                (2, 4..=7) => "DMA2DAD",
+                (2, 8..=9) => "DMA2CNT_L",
+                (2, 10..=11) => "DMA2CNT_H",
+                (3, 0..=3) => "DMA3SAD",
+                (3, 4..=7) => "DMA3DAD",
+                (3, 8..=9) => "DMA3CNT_L",
+                (3, 10..=11) => "DMA3CNT_H",
+                _ => "DMAx",
+            }
+        }
+        0x120..=0x127 => "SIODATA",
+        0x128..=0x129 => "SIOCNT",
+        0x12A..=0x12B => "SIODATA8",
+        _ => lookup_gba_mmio(off).map(|s| s.name).unwrap_or("Unknown GBA MMIO"),
+    }
+}
+
+/// Human-readable label for what hardware/software event should update an address.
+pub fn gba_wait_source_label(addr: u64) -> &'static str {
+    let a = addr & 0xFFFF_FFFF;
+    match a {
+        0x0400_0130..=0x0400_0131 => "keypad (klawisz)",
+        0x0400_0004..=0x0400_0007 => "PPU / VBlank (obraz)",
+        0x0400_0100..=0x0400_010F => "timer (TM0-TM3)",
+        0x0400_00B0..=0x0400_00DF => "DMA (DMA0-DMA3)",
+        0x0400_0200..=0x0400_0209 => "interrupt (przerwanie)",
+        0x0400_0120..=0x0400_012F | 0x0400_0134..=0x0400_0135 => "serial / SIO",
+        0x0400_0140..=0x0400_0159 => "Joy Bus",
+        0x0400_0060..=0x0400_00A7 => "audio",
+        0x0300_7FF8..=0x0300_7FF9 | 0x03FF_FFF8..=0x03FF_FFF9 => "interrupt (BIOS VBlank/IRQ flag)",
+        0x0200_0000..0x0400_0000 => "interrupt / DMA / CPU state (RAM)",
+        0x0400_0000..0x0400_0400 => "unimplemented MMIO",
+        _ if a < 0x4000
+            || (0x0500_0000..0x0E02_0000).contains(&a) => "memory",
+        _ => "unmapped memory",
+    }
+}
+
 fn escape_c_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {

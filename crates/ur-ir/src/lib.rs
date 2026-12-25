@@ -416,6 +416,8 @@ pub struct IrProgram {
     pub arch: Arch,
     pub entry_addr: u64,
     pub blocks: BTreeMap<u64, IrBlock>,
+    pub insn_limit: Option<usize>,
+    pub limit_reached: bool,
 }
 
 impl IrProgram {
@@ -511,6 +513,13 @@ impl IrProgram {
             ("guest_insn_count", JsonValue::Number(self.total_guest_insns() as f64)),
             ("ir_op_count", JsonValue::Number(self.total_ir_ops() as f64)),
             ("unimplemented_count", JsonValue::Number(self.total_unimplemented() as f64)),
+            (
+                "insn_limit",
+                self.insn_limit
+                    .map(|n| JsonValue::Number(n as f64))
+                    .unwrap_or(JsonValue::Null),
+            ),
+            ("limit_reached", JsonValue::Bool(self.limit_reached)),
             ("blocks", JsonValue::Array(blocks)),
         ])
     }

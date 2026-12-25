@@ -1,13 +1,15 @@
 pub mod cpu;
 pub mod engine;
 pub mod platform;
+pub mod stop_analysis;
 pub mod trap;
 
 pub use engine::{
-    lift_target_cfg, run_target, run_target_with_trace, FramebufferSummary, RunConfig, RunReport,
-    TraceEntry,
+    lift_target_cfg, run_target, run_target_diagnostic, run_target_with_trace,
+    DiagnosticRunOutput, FrameCheckpoint, FramebufferSummary, RunConfig, RunReport, TraceEntry,
 };
 pub use platform::gba_mmio::{MmioStatus, TEST_TRAP_MMIO_0, TEST_TRAP_MMIO_1, TEST_TRAP_SWI};
+pub use stop_analysis::{LoopInsn, LoopReadObservation, StopAnalysis, StopCategory};
 pub use trap::{GapImpact, HardwareGap, PlatformEvent, ShimTrap, TrapKind};
 
 #[cfg(test)]

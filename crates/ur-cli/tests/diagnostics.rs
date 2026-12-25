@@ -272,3 +272,73 @@ fn diagnose_with_aot_traces_n_and_verifies_2n_catches_late_indirect_block() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn diagnose_shareable_omits_aot_ir_images_and_strips_user_paths() {
+    let bin = env!("CARGO_BIN_EXE_unirecomp");
+    let base = unique_temp_dir("diag_shareable");
+    let secret_dir = base.join("secret_user_dir").join("my_roms");
+    fs::create_dir_all(&secret_dir).unwrap();
+    let rom_path = secret_dir.join("test_target.gba");
+
+    // Clean-room key-wait ROM
+    let mut rom = vec![0u8; 4096];
+    rom[0..4].copy_from_slice(&0xEA00_002Eu32.to_le_bytes());
+    rom[0xA0..0xA9].copy_from_slice(b"URSHAREBL");
+    rom[0xAC..0xB0].copy_from_slice(b"URT7");
+    rom[0xB0..0xB2].copy_from_slice(b"UR");
+    rom[0xB2] = 0x96;
+    let mut chk: u8 = 0;
+    for &b in &rom[0xA0..0xBD] {
+        chk = chk.wrapping_sub(b);
+    }
+    rom[0xBD] = chk.wrapping_sub(0x19);
+    for (i, w) in [0xE3A0_0301u32, 0xE280_0E13, 0xE1D0_10B0, 0xE311_0001, 0x1AFF_FFFC]
+        .iter()
+        .enumerate()
+    {
+        let off = 0xC0 + i * 4;
+        rom[off..off + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    fs::write(&rom_path, &rom).unwrap();
+
+    let out_dir = base.join("out");
+    let output = Command::new(bin)
+        .args([
+            "diagnose",
+            rom_path.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--with-aot",
+            "--shareable",
+            "--max-steps",
+            "5000",
+        ])
+        .output()
+        .expect("diagnose --shareable failed");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "diagnose --shareable failed:\n{stdout}\n{stderr}");
+
+    assert!(out_dir.join("REPORT.md").is_file());
+    assert!(out_dir.join("diagnostic_bundle.json").is_file());
+    assert!(!out_dir.join("aot").exists(), "aot/ must be omitted in --shareable mode");
+    assert!(!out_dir.join("lifted_ir.txt").exists(), "lifted_ir.txt must be omitted in --shareable mode");
+    assert!(!out_dir.join("framebuffer.bmp").exists(), "framebuffer.bmp must be omitted in --shareable mode");
+    assert!(!out_dir.join("frames").exists(), "frames/ must be omitted in --shareable mode");
+
+    let report_md = fs::read_to_string(out_dir.join("REPORT.md")).unwrap();
+    let bundle_txt = fs::read_to_string(out_dir.join("diagnostic_bundle.json")).unwrap();
+    assert!(!report_md.contains("secret_user_dir"), "REPORT.md leaked user path");
+    assert!(!report_md.contains("my_roms"), "REPORT.md leaked user path");
+    assert!(!bundle_txt.contains("secret_user_dir"), "bundle JSON leaked user path");
+    assert!(!bundle_txt.contains("my_roms"), "bundle JSON leaked user path");
+
+    let parsed = parse_json(&bundle_txt).expect("invalid bundle JSON");
+    assert_eq!(parsed.get("shareable").and_then(|v| v.as_bool()), Some(true));
+    assert!(matches!(parsed.get("static_ir_preview"), Some(ur_core::json::JsonValue::Null)));
+    assert!(matches!(parsed.get("framebuffer_ascii_24x8"), Some(ur_core::json::JsonValue::Null)));
+    assert!(parsed.get("stop_analysis").and_then(|v| v.as_object()).is_some());
+
+    let _ = fs::remove_dir_all(&base);
+}

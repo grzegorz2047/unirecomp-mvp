@@ -311,9 +311,11 @@ fn generate_c_source(
         let _ = writeln!(out, "    ur_gba_ram_sha256(&gba, ram_sha);");
         let _ = writeln!(out, "    if (args.out_fb) {{ ur_write_bmp(args.out_fb, &fb); }}");
         let _ = writeln!(out, "    if (args.json) {{");
+        let _ = writeln!(out, "        UrGbaAudioSummary audio_sum;");
+        let _ = writeln!(out, "        ur_gba_audio_summary(&gba.audio, &audio_sum);");
         let _ = writeln!(
             out,
-            "        ur_print_report_json(\"{}\", \"{abi_str}\", steps, gba.frames_presented, gba.vblank_frames, &cpu, ram_sha, NULL, 0u, &fb, &gba.traps);",
+            "        ur_print_report_json(\"{}\", \"{abi_str}\", steps, gba.frames_presented, gba.vblank_frames, &cpu, ram_sha, NULL, 0u, &fb, &audio_sum, &gba.traps);",
             program.arch.as_str()
         );
         let _ = writeln!(out, "    }} else {{");
@@ -348,7 +350,7 @@ fn generate_c_source(
         let _ = writeln!(out, "    if (args.json) {{");
         let _ = writeln!(
             out,
-            "        ur_print_report_json(\"{}\", \"{abi_str}\", steps, frames, 0u, &cpu, ram_sha, posix.stdout_buf, posix.stdout_len, posix.has_fb ? &posix.fb : NULL, &posix.traps);",
+            "        ur_print_report_json(\"{}\", \"{abi_str}\", steps, frames, 0u, &cpu, ram_sha, posix.stdout_buf, posix.stdout_len, posix.has_fb ? &posix.fb : NULL, NULL, &posix.traps);",
             program.arch.as_str()
         );
         let _ = writeln!(out, "    }} else {{");

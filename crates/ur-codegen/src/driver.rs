@@ -113,6 +113,7 @@ pub struct DifferentialResult {
     pub final_regs_match: bool,
     pub ram_sha_match: bool,
     pub fb_sha_match: bool,
+    pub audio_sha_match: bool,
     pub traps_match: bool,
     pub trace_steps: Option<u64>,
     pub verify_steps: u64,
@@ -124,6 +125,8 @@ pub struct DifferentialResult {
     pub aot_ram_sha: Option<String>,
     pub interp_fb_sha: Option<String>,
     pub aot_fb_sha: Option<String>,
+    pub interp_audio_sha: Option<String>,
+    pub aot_audio_sha: Option<String>,
     pub static_cfg_incomplete: bool,
     pub mismatches: Vec<String>,
 }
@@ -141,6 +144,7 @@ impl DifferentialResult {
             ("final_regs_match", JsonValue::Bool(self.final_regs_match)),
             ("ram_sha_match", JsonValue::Bool(self.ram_sha_match)),
             ("fb_sha_match", JsonValue::Bool(self.fb_sha_match)),
+            ("audio_sha_match", JsonValue::Bool(self.audio_sha_match)),
             ("traps_match", JsonValue::Bool(self.traps_match)),
             ("static_cfg_incomplete", JsonValue::Bool(self.static_cfg_incomplete)),
             (
@@ -174,6 +178,14 @@ impl DifferentialResult {
             (
                 "aot_fb_sha",
                 self.aot_fb_sha.clone().map(JsonValue::String).unwrap_or(JsonValue::Null),
+            ),
+            (
+                "interp_audio_sha",
+                self.interp_audio_sha.clone().map(JsonValue::String).unwrap_or(JsonValue::Null),
+            ),
+            (
+                "aot_audio_sha",
+                self.aot_audio_sha.clone().map(JsonValue::String).unwrap_or(JsonValue::Null),
             ),
             (
                 "mismatches",
@@ -787,6 +799,32 @@ pub fn verify_aot_against_interpreter(
         ));
     }
 
+    let interp_audio_sha = interp.audio.as_ref().map(|a| a.pcm_sha256.clone());
+    let interp_fifo_a = interp.audio.as_ref().map(|a| a.dma_fifo_a_refills);
+    let interp_fifo_b = interp.audio.as_ref().map(|a| a.dma_fifo_b_refills);
+    let aot_audio_obj = aot_json.get("audio").filter(|v| v.as_object().is_some());
+    let aot_audio_sha = aot_audio_obj
+        .and_then(|a| a.get("pcm_sha256"))
+        .and_then(|s| s.as_str())
+        .map(|s| s.to_string());
+    let aot_fifo_a = aot_audio_obj
+        .and_then(|a| a.get("dma_fifo_a_refills"))
+        .and_then(|n| n.as_f64())
+        .map(|n| n as u64);
+    let aot_fifo_b = aot_audio_obj
+        .and_then(|a| a.get("dma_fifo_b_refills"))
+        .and_then(|n| n.as_f64())
+        .map(|n| n as u64);
+    let audio_sha_match = interp_audio_sha == aot_audio_sha
+        && interp_fifo_a == aot_fifo_a
+        && interp_fifo_b == aot_fifo_b;
+    if !audio_sha_match {
+        mismatches.push(format!(
+            "audio mismatch: interp=(sha={:?}, fifo_a={:?}, fifo_b={:?}) aot=(sha={:?}, fifo_a={:?}, fifo_b={:?})",
+            interp_audio_sha, interp_fifo_a, interp_fifo_b, aot_audio_sha, aot_fifo_a, aot_fifo_b
+        ));
+    }
+
     let interp_traps: BTreeSet<(String, u64)> = interp
         .traps
         .iter()
@@ -826,6 +864,7 @@ pub fn verify_aot_against_interpreter(
         final_regs_match,
         ram_sha_match,
         fb_sha_match,
+        audio_sha_match,
         traps_match,
         trace_steps: None,
         verify_steps: cfg.max_steps,
@@ -837,6 +876,8 @@ pub fn verify_aot_against_interpreter(
         aot_ram_sha,
         interp_fb_sha,
         aot_fb_sha,
+        interp_audio_sha,
+        aot_audio_sha,
         static_cfg_incomplete,
         mismatches,
     })

@@ -737,11 +737,11 @@ static inline const char *ur_write_width_access(UrWidth w) {
 
 static inline const char *ur_dma_timing3_hint(size_t ch) {
     switch (ch) {
-        case 0u: return "DMA0CNT_H (start timing 3: Special / Sound FIFO)";
-        case 1u: return "DMA1CNT_H (start timing 3: Special / Sound FIFO)";
-        case 2u: return "DMA2CNT_H (start timing 3: Special / Sound FIFO)";
-        case 3u: return "DMA3CNT_H (start timing 3: Special / Sound FIFO)";
-        default: return "DMAxCNT_H (start timing 3: Special / Sound FIFO)";
+        case 0u: return "DMA0CNT_H (start timing 3: prohibited)";
+        case 1u: return "DMA1CNT_H (start timing 3: non-FIFO destination)";
+        case 2u: return "DMA2CNT_H (start timing 3: non-FIFO destination)";
+        case 3u: return "DMA3CNT_H (start timing 3: Video Capture)";
+        default: return "DMAxCNT_H (start timing 3: Special)";
     }
 }
 
@@ -949,6 +949,650 @@ typedef struct {
 } UrBgLayer;
 
 typedef struct {
+    uint32_t sample_rate_hz;
+    uint64_t samples_generated;
+    uint64_t non_silent_samples;
+    uint16_t peak_abs;
+    uint64_t dma_fifo_a_refills;
+    uint64_t dma_fifo_b_refills;
+    char pcm_sha256[65];
+} UrGbaAudioSummary;
+
+typedef struct {
+    int8_t buf[32];
+    uint8_t head;
+    uint8_t len;
+    int8_t latched;
+    uint64_t pops;
+    uint64_t dma_refills;
+} UrDirectSoundFifo;
+
+typedef struct {
+    bool active;
+    bool dac_enabled;
+    uint8_t duty;
+    uint8_t duty_pos;
+    uint16_t freq;
+    uint64_t period_sub;
+    uint8_t len_counter;
+    bool len_enable;
+    uint8_t env_init;
+    bool env_add;
+    uint8_t env_period;
+    uint8_t env_timer;
+    uint8_t env_vol;
+    uint8_t sweep_period;
+    bool sweep_negate;
+    uint8_t sweep_shift;
+    uint8_t sweep_timer;
+    uint16_t sweep_shadow;
+    bool sweep_enabled;
+    bool sweep_negated;
+} UrPulseCh;
+
+typedef struct {
+    bool active;
+    bool dac_enabled;
+    bool dimension;
+    uint8_t bank;
+    uint8_t cur_bank;
+    uint8_t pos;
+    uint8_t vol_code;
+    uint16_t rate;
+    uint64_t period_sub;
+    uint16_t len_counter;
+    bool len_enable;
+    uint8_t wave_ram[32];
+} UrWaveCh;
+
+typedef struct {
+    bool active;
+    bool dac_enabled;
+    uint8_t len_counter;
+    bool len_enable;
+    uint8_t env_init;
+    bool env_add;
+    uint8_t env_period;
+    uint8_t env_timer;
+    uint8_t env_vol;
+    uint8_t ratio;
+    bool width_7;
+    uint8_t shift;
+    uint16_t lfsr;
+    uint64_t period_sub;
+} UrNoiseCh;
+
+typedef struct {
+    bool master_enable;
+    UrPulseCh ch1;
+    UrPulseCh ch2;
+    UrWaveCh ch3;
+    UrNoiseCh ch4;
+    UrDirectSoundFifo fifo[2];
+    uint64_t fs_sub;
+    uint8_t fs_step;
+    uint64_t samples_generated;
+    uint64_t non_silent_samples;
+    uint16_t peak_abs;
+    UrSha256 pcm_sha;
+} UrGbaAudio;
+
+static inline void ur_gba_fifo_reset(UrDirectSoundFifo *f) {
+    f->head = 0u;
+    f->len = 0u;
+    f->latched = 0;
+}
+
+static inline void ur_gba_fifo_push_byte(UrDirectSoundFifo *f, int8_t b) {
+    if (f->len < 32u) {
+        size_t idx = ((size_t)f->head + (size_t)f->len) & 31u;
+        f->buf[idx] = b;
+        f->len++;
+    } else {
+        f->buf[f->head] = b;
+        f->head = (uint8_t)((f->head + 1u) & 31u);
+    }
+}
+
+static inline void ur_gba_fifo_push_word(UrDirectSoundFifo *f, uint32_t word) {
+    ur_gba_fifo_push_byte(f, (int8_t)(uint8_t)(word & 0xFFu));
+    ur_gba_fifo_push_byte(f, (int8_t)(uint8_t)((word >> 8) & 0xFFu));
+    ur_gba_fifo_push_byte(f, (int8_t)(uint8_t)((word >> 16) & 0xFFu));
+    ur_gba_fifo_push_byte(f, (int8_t)(uint8_t)((word >> 24) & 0xFFu));
+}
+
+static inline bool ur_gba_fifo_pop(UrDirectSoundFifo *f) {
+    if (f->len > 0u) {
+        f->latched = f->buf[f->head];
+        f->head = (uint8_t)((f->head + 1u) & 31u);
+        f->len--;
+    } else {
+        f->latched = 0;
+    }
+    f->pops++;
+    return f->len <= 16u;
+}
+
+static inline uint16_t ur_gba_pulse_calc_sweep(UrPulseCh *ch) {
+    uint16_t delta = (uint16_t)(ch->sweep_shadow >> ch->sweep_shift);
+    if (ch->sweep_negate) {
+        ch->sweep_negated = true;
+        return (delta > ch->sweep_shadow) ? 0u : (uint16_t)(ch->sweep_shadow - delta);
+    }
+    return (uint16_t)(ch->sweep_shadow + delta);
+}
+
+static inline void ur_gba_pulse_trigger(UrPulseCh *ch, bool has_sweep) {
+    ch->active = ch->dac_enabled;
+    if (ch->len_counter == 0u) ch->len_counter = 64u;
+    ch->period_sub = 0ULL;
+    ch->duty_pos = 0u;
+    ch->env_vol = ch->env_init;
+    ch->env_timer = (ch->env_period == 0u) ? 8u : ch->env_period;
+    if (has_sweep) {
+        ch->sweep_shadow = ch->freq;
+        ch->sweep_timer = (ch->sweep_period == 0u) ? 8u : ch->sweep_period;
+        ch->sweep_enabled = (ch->sweep_period != 0u || ch->sweep_shift != 0u);
+        ch->sweep_negated = false;
+        if (ch->sweep_shift != 0u) {
+            uint16_t nf = ur_gba_pulse_calc_sweep(ch);
+            if (nf > 2047u) ch->active = false;
+        }
+    }
+}
+
+static inline void ur_gba_pulse_tick_osc(UrPulseCh *ch, uint64_t cycles) {
+    if (!ch->active) return;
+    uint64_t diff = (ch->freq < 2048u) ? (2048ULL - (uint64_t)ch->freq) : 1ULL;
+    uint64_t period = diff * 16ULL;
+    uint64_t total = ch->period_sub + cycles;
+    ch->period_sub = total % period;
+    uint64_t steps = total / period;
+    if (steps > 0ULL) ch->duty_pos = (uint8_t)(((uint64_t)ch->duty_pos + steps) & 7ULL);
+}
+
+static inline void ur_gba_pulse_tick_len(UrPulseCh *ch) {
+    if (ch->len_enable && ch->len_counter > 0u) {
+        ch->len_counter--;
+        if (ch->len_counter == 0u) ch->active = false;
+    }
+}
+
+static inline void ur_gba_pulse_tick_env(UrPulseCh *ch) {
+    if (ch->env_period == 0u) return;
+    if (ch->env_timer > 0u) ch->env_timer--;
+    if (ch->env_timer == 0u) {
+        ch->env_timer = ch->env_period;
+        if (ch->env_add) {
+            if (ch->env_vol < 15u) ch->env_vol++;
+        } else {
+            if (ch->env_vol > 0u) ch->env_vol--;
+        }
+    }
+}
+
+static inline void ur_gba_pulse_tick_sweep(UrPulseCh *ch) {
+    if (ch->sweep_timer > 0u) ch->sweep_timer--;
+    if (ch->sweep_timer == 0u) {
+        ch->sweep_timer = (ch->sweep_period == 0u) ? 8u : ch->sweep_period;
+        if (ch->sweep_enabled && ch->sweep_period != 0u) {
+            uint16_t nf = ur_gba_pulse_calc_sweep(ch);
+            if (nf > 2047u) {
+                ch->active = false;
+            } else if (ch->sweep_shift != 0u) {
+                ch->sweep_shadow = nf;
+                ch->freq = nf;
+                uint16_t nf2 = ur_gba_pulse_calc_sweep(ch);
+                if (nf2 > 2047u) ch->active = false;
+            }
+        }
+    }
+}
+
+static inline int32_t ur_gba_pulse_sample(const UrPulseCh *ch) {
+    static const uint8_t DUTY[4][8] = {
+        { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 1u },
+        { 1u, 0u, 0u, 0u, 0u, 0u, 0u, 1u },
+        { 1u, 0u, 0u, 0u, 0u, 1u, 1u, 1u },
+        { 0u, 1u, 1u, 1u, 1u, 1u, 1u, 0u }
+    };
+    if (!ch->active || !ch->dac_enabled) return 0;
+    int32_t v = (int32_t)ch->env_vol;
+    return DUTY[ch->duty & 3u][ch->duty_pos & 7u] ? v : -v;
+}
+
+static inline void ur_gba_wave_sync_io(const UrWaveCh *ch, uint8_t io[0x400u]) {
+    size_t cpu_bank = (size_t)((ch->bank & 1u) ^ 1u);
+    memcpy(io + 0x90, ch->wave_ram + cpu_bank * 16u, 16u);
+}
+
+static inline void ur_gba_wave_reset_keep_ram(UrWaveCh *ch) {
+    uint8_t saved[32];
+    memcpy(saved, ch->wave_ram, 32u);
+    memset(ch, 0, sizeof(*ch));
+    memcpy(ch->wave_ram, saved, 32u);
+}
+
+static inline void ur_gba_wave_trigger(UrWaveCh *ch) {
+    ch->active = ch->dac_enabled;
+    if (ch->len_counter == 0u) ch->len_counter = 256u;
+    ch->period_sub = 0ULL;
+    ch->pos = 0u;
+    ch->cur_bank = ch->dimension ? 0u : (uint8_t)(ch->bank & 1u);
+}
+
+static inline void ur_gba_wave_tick_osc(UrWaveCh *ch, uint64_t cycles) {
+    if (!ch->active) return;
+    uint64_t diff = (ch->rate < 2048u) ? (2048ULL - (uint64_t)ch->rate) : 1ULL;
+    uint64_t period = diff * 8ULL;
+    uint64_t total = ch->period_sub + cycles;
+    ch->period_sub = total % period;
+    uint64_t steps = total / period;
+    if (steps > 0ULL) {
+        if (ch->dimension) {
+            uint64_t next = ((uint64_t)ch->cur_bank * 32ULL + (uint64_t)ch->pos + steps) & 63ULL;
+            ch->cur_bank = (uint8_t)(next >> 5);
+            ch->pos = (uint8_t)(next & 31ULL);
+        } else {
+            ch->pos = (uint8_t)(((uint64_t)ch->pos + steps) & 31ULL);
+            ch->cur_bank = (uint8_t)(ch->bank & 1u);
+        }
+    }
+}
+
+static inline void ur_gba_wave_tick_len(UrWaveCh *ch) {
+    if (ch->len_enable && ch->len_counter > 0u) {
+        ch->len_counter--;
+        if (ch->len_counter == 0u) ch->active = false;
+    }
+}
+
+static inline int32_t ur_gba_wave_sample(const UrWaveCh *ch) {
+    if (!ch->active || !ch->dac_enabled) return 0;
+    size_t idx = ((size_t)ch->cur_bank * 16u + (size_t)(ch->pos / 2u)) & 31u;
+    uint8_t raw_byte = ch->wave_ram[idx];
+    uint8_t nib = ((ch->pos & 1u) == 0u) ? (uint8_t)((raw_byte >> 4) & 0x0Fu) : (uint8_t)(raw_byte & 0x0Fu);
+    int32_t raw = (int32_t)nib * 2 - 15;
+    if ((ch->vol_code & 4u) != 0u) return (raw * 3) / 4;
+    switch (ch->vol_code & 3u) {
+        case 1u: return raw;
+        case 2u: return raw / 2;
+        case 3u: return raw / 4;
+        default: return 0;
+    }
+}
+
+static inline void ur_gba_noise_reset(UrNoiseCh *ch) {
+    memset(ch, 0, sizeof(*ch));
+    ch->lfsr = 0x7FFFu;
+}
+
+static inline void ur_gba_noise_trigger(UrNoiseCh *ch) {
+    ch->active = ch->dac_enabled;
+    if (ch->len_counter == 0u) ch->len_counter = 64u;
+    ch->period_sub = 0ULL;
+    ch->env_vol = ch->env_init;
+    ch->env_timer = (ch->env_period == 0u) ? 8u : ch->env_period;
+    ch->lfsr = ch->width_7 ? 0x7Fu : 0x7FFFu;
+}
+
+static inline void ur_gba_noise_tick_osc(UrNoiseCh *ch, uint64_t cycles) {
+    if (!ch->active || ch->shift >= 14u) return;
+    uint64_t base_period = (ch->ratio == 0u) ? 32ULL : (64ULL * (uint64_t)ch->ratio);
+    uint64_t period = base_period << (uint32_t)ch->shift;
+    uint64_t total = ch->period_sub + cycles;
+    ch->period_sub = total % period;
+    uint64_t steps = total / period;
+    if (steps > 2048ULL) steps = 2048ULL;
+    for (uint64_t i = 0ULL; i < steps; i++) {
+        uint16_t bit = (uint16_t)((ch->lfsr & 1u) ^ ((ch->lfsr >> 1) & 1u));
+        ch->lfsr = (uint16_t)((ch->lfsr >> 1) | (uint16_t)(bit << 14));
+        if (ch->width_7) {
+            ch->lfsr = (uint16_t)((ch->lfsr & (uint16_t)~(1u << 6)) | (uint16_t)(bit << 6));
+        }
+    }
+}
+
+static inline void ur_gba_noise_tick_len(UrNoiseCh *ch) {
+    if (ch->len_enable && ch->len_counter > 0u) {
+        ch->len_counter--;
+        if (ch->len_counter == 0u) ch->active = false;
+    }
+}
+
+static inline void ur_gba_noise_tick_env(UrNoiseCh *ch) {
+    if (ch->env_period == 0u) return;
+    if (ch->env_timer > 0u) ch->env_timer--;
+    if (ch->env_timer == 0u) {
+        ch->env_timer = ch->env_period;
+        if (ch->env_add) {
+            if (ch->env_vol < 15u) ch->env_vol++;
+        } else {
+            if (ch->env_vol > 0u) ch->env_vol--;
+        }
+    }
+}
+
+static inline int32_t ur_gba_noise_sample(const UrNoiseCh *ch) {
+    if (!ch->active || !ch->dac_enabled) return 0;
+    int32_t v = (int32_t)ch->env_vol;
+    return ((ch->lfsr & 1u) == 0u) ? v : -v;
+}
+
+static inline void ur_gba_audio_sync_soundcnt_x(const UrGbaAudio *a, uint8_t io[0x400u]) {
+    uint8_t val = 0u;
+    if (a->master_enable) {
+        val |= 0x80u;
+        if (a->ch1.active) val |= 0x01u;
+        if (a->ch2.active) val |= 0x02u;
+        if (a->ch3.active) val |= 0x04u;
+        if (a->ch4.active) val |= 0x08u;
+    }
+    io[0x84] = val;
+    io[0x85] = 0u;
+}
+
+static inline void ur_gba_audio_reset_regs(UrGbaAudio *a, uint8_t io[0x400u]) {
+    a->master_enable = false;
+    memset(&a->ch1, 0, sizeof(a->ch1));
+    memset(&a->ch2, 0, sizeof(a->ch2));
+    memset(&a->ch3, 0, sizeof(a->ch3));
+    ur_gba_noise_reset(&a->ch4);
+    ur_gba_fifo_reset(&a->fifo[0]);
+    ur_gba_fifo_reset(&a->fifo[1]);
+    a->fs_sub = 0ULL;
+    a->fs_step = 0u;
+    memset(io + 0x60, 0, 0x48u);
+    io[0x88] = 0x00u;
+    io[0x89] = 0x02u;
+}
+
+static inline void ur_gba_audio_write_io(UrGbaAudio *a, uint8_t io[0x400u], size_t off, const uint8_t *bytes, size_t len) {
+    for (size_t i = 0u; i < len; i++) {
+        size_t idx = off + i;
+        if (idx < 0x60u || idx >= 0xA8u) continue;
+        uint8_t b = bytes[i];
+        if (idx >= 0xA0u && idx <= 0xA3u) {
+            ur_gba_fifo_push_byte(&a->fifo[0], (int8_t)b);
+            io[idx] = 0u;
+        } else if (idx >= 0xA4u && idx <= 0xA7u) {
+            ur_gba_fifo_push_byte(&a->fifo[1], (int8_t)b);
+            io[idx] = 0u;
+        } else if (idx >= 0x90u && idx <= 0x9Fu) {
+            size_t cpu_bank = (size_t)((a->ch3.bank & 1u) ^ 1u);
+            a->ch3.wave_ram[cpu_bank * 16u + (idx - 0x90u)] = b;
+            io[idx] = b;
+        } else if (idx == 0x88u) {
+            io[0x88] = (uint8_t)(b & 0xFEu);
+        } else if (idx == 0x89u) {
+            io[0x89] = (uint8_t)(b & 0xC3u);
+        } else if (idx == 0x84u) {
+            bool new_en = (b & 0x80u) != 0u;
+            if (!new_en) {
+                a->master_enable = false;
+                memset(&a->ch1, 0, sizeof(a->ch1));
+                memset(&a->ch2, 0, sizeof(a->ch2));
+                ur_gba_wave_reset_keep_ram(&a->ch3);
+                ur_gba_noise_reset(&a->ch4);
+                a->fs_sub = 0ULL;
+                a->fs_step = 0u;
+                memset(io + 0x60, 0, 0x23u);
+                ur_gba_wave_sync_io(&a->ch3, io);
+            } else if (!a->master_enable) {
+                a->master_enable = true;
+                a->fs_sub = 0ULL;
+                a->fs_step = 0u;
+            }
+        } else if (idx == 0x85u) {
+            io[0x85] = 0u;
+        } else if (idx == 0x82u) {
+            io[0x82] = (uint8_t)(b & 0x0Fu);
+        } else if (idx == 0x83u) {
+            if ((b & 0x08u) != 0u) ur_gba_fifo_reset(&a->fifo[0]);
+            if ((b & 0x80u) != 0u) ur_gba_fifo_reset(&a->fifo[1]);
+            io[0x83] = (uint8_t)(b & 0x77u);
+        } else if (idx >= 0x60u && idx <= 0x81u) {
+            if (!a->master_enable) continue;
+            switch (idx) {
+                case 0x60u: {
+                    bool new_neg = (b & 0x08u) != 0u;
+                    a->ch1.sweep_shift = (uint8_t)(b & 0x07u);
+                    a->ch1.sweep_negate = new_neg;
+                    a->ch1.sweep_period = (uint8_t)((b >> 4) & 0x07u);
+                    if (!new_neg && a->ch1.sweep_negated) a->ch1.active = false;
+                    io[0x60] = (uint8_t)(b & 0x7Fu);
+                    break;
+                }
+                case 0x61u: io[0x61] = 0u; break;
+                case 0x62u:
+                    a->ch1.len_counter = (uint8_t)(64u - (b & 0x3Fu));
+                    a->ch1.duty = (uint8_t)((b >> 6) & 0x03u);
+                    io[0x62] = b;
+                    break;
+                case 0x63u:
+                    a->ch1.env_period = (uint8_t)(b & 0x07u);
+                    a->ch1.env_add = (b & 0x08u) != 0u;
+                    a->ch1.env_init = (uint8_t)((b >> 4) & 0x0Fu);
+                    a->ch1.dac_enabled = (b & 0xF8u) != 0u;
+                    if (!a->ch1.dac_enabled) a->ch1.active = false;
+                    io[0x63] = b;
+                    break;
+                case 0x64u:
+                    a->ch1.freq = (uint16_t)((a->ch1.freq & 0x0700u) | (uint16_t)b);
+                    io[0x64] = b;
+                    break;
+                case 0x65u:
+                    a->ch1.freq = (uint16_t)((a->ch1.freq & 0x00FFu) | (((uint16_t)(b & 0x07u)) << 8));
+                    a->ch1.len_enable = (b & 0x40u) != 0u;
+                    io[0x65] = (uint8_t)(b & 0x47u);
+                    if ((b & 0x80u) != 0u) ur_gba_pulse_trigger(&a->ch1, true);
+                    break;
+                case 0x68u:
+                    a->ch2.len_counter = (uint8_t)(64u - (b & 0x3Fu));
+                    a->ch2.duty = (uint8_t)((b >> 6) & 0x03u);
+                    io[0x68] = b;
+                    break;
+                case 0x69u:
+                    a->ch2.env_period = (uint8_t)(b & 0x07u);
+                    a->ch2.env_add = (b & 0x08u) != 0u;
+                    a->ch2.env_init = (uint8_t)((b >> 4) & 0x0Fu);
+                    a->ch2.dac_enabled = (b & 0xF8u) != 0u;
+                    if (!a->ch2.dac_enabled) a->ch2.active = false;
+                    io[0x69] = b;
+                    break;
+                case 0x6Cu:
+                    a->ch2.freq = (uint16_t)((a->ch2.freq & 0x0700u) | (uint16_t)b);
+                    io[0x6C] = b;
+                    break;
+                case 0x6Du:
+                    a->ch2.freq = (uint16_t)((a->ch2.freq & 0x00FFu) | (((uint16_t)(b & 0x07u)) << 8));
+                    a->ch2.len_enable = (b & 0x40u) != 0u;
+                    io[0x6D] = (uint8_t)(b & 0x47u);
+                    if ((b & 0x80u) != 0u) ur_gba_pulse_trigger(&a->ch2, false);
+                    break;
+                case 0x70u: {
+                    uint8_t old_bank = a->ch3.bank;
+                    a->ch3.dimension = (b & 0x20u) != 0u;
+                    a->ch3.bank = (uint8_t)((b >> 6) & 1u);
+                    a->ch3.dac_enabled = (b & 0x80u) != 0u;
+                    if (!a->ch3.dac_enabled) a->ch3.active = false;
+                    io[0x70] = (uint8_t)(b & 0xE0u);
+                    if (a->ch3.bank != old_bank) ur_gba_wave_sync_io(&a->ch3, io);
+                    break;
+                }
+                case 0x71u: io[0x71] = 0u; break;
+                case 0x72u:
+                    a->ch3.len_counter = (uint16_t)(256u - (uint16_t)b);
+                    io[0x72] = b;
+                    break;
+                case 0x73u:
+                    a->ch3.vol_code = (uint8_t)((b >> 5) & 0x07u);
+                    io[0x73] = (uint8_t)(b & 0xE0u);
+                    break;
+                case 0x74u:
+                    a->ch3.rate = (uint16_t)((a->ch3.rate & 0x0700u) | (uint16_t)b);
+                    io[0x74] = b;
+                    break;
+                case 0x75u:
+                    a->ch3.rate = (uint16_t)((a->ch3.rate & 0x00FFu) | (((uint16_t)(b & 0x07u)) << 8));
+                    a->ch3.len_enable = (b & 0x40u) != 0u;
+                    io[0x75] = (uint8_t)(b & 0x47u);
+                    if ((b & 0x80u) != 0u) ur_gba_wave_trigger(&a->ch3);
+                    break;
+                case 0x78u:
+                    a->ch4.len_counter = (uint8_t)(64u - (b & 0x3Fu));
+                    io[0x78] = (uint8_t)(b & 0x3Fu);
+                    break;
+                case 0x79u:
+                    a->ch4.env_period = (uint8_t)(b & 0x07u);
+                    a->ch4.env_add = (b & 0x08u) != 0u;
+                    a->ch4.env_init = (uint8_t)((b >> 4) & 0x0Fu);
+                    a->ch4.dac_enabled = (b & 0xF8u) != 0u;
+                    if (!a->ch4.dac_enabled) a->ch4.active = false;
+                    io[0x79] = b;
+                    break;
+                case 0x7Cu:
+                    a->ch4.ratio = (uint8_t)(b & 0x07u);
+                    a->ch4.width_7 = (b & 0x08u) != 0u;
+                    a->ch4.shift = (uint8_t)((b >> 4) & 0x0Fu);
+                    io[0x7C] = b;
+                    break;
+                case 0x7Du:
+                    a->ch4.len_enable = (b & 0x40u) != 0u;
+                    io[0x7D] = (uint8_t)(b & 0x40u);
+                    if ((b & 0x80u) != 0u) ur_gba_noise_trigger(&a->ch4);
+                    break;
+                case 0x80u: io[0x80] = (uint8_t)(b & 0x77u); break;
+                case 0x81u: io[0x81] = b; break;
+                default: io[idx] = 0u; break;
+            }
+        }
+    }
+    ur_gba_audio_sync_soundcnt_x(a, io);
+}
+
+static inline void ur_gba_audio_tick_psg(UrGbaAudio *a, uint8_t io[0x400u], uint64_t cycles) {
+    if (!a->master_enable || cycles == 0ULL) return;
+    ur_gba_pulse_tick_osc(&a->ch1, cycles);
+    ur_gba_pulse_tick_osc(&a->ch2, cycles);
+    ur_gba_wave_tick_osc(&a->ch3, cycles);
+    ur_gba_noise_tick_osc(&a->ch4, cycles);
+    uint64_t total = a->fs_sub + cycles;
+    while (total >= UR_GBA_CYCLES_PER_FRAME_SEQ) {
+        total -= UR_GBA_CYCLES_PER_FRAME_SEQ;
+        uint8_t step = a->fs_step;
+        a->fs_step = (uint8_t)((a->fs_step + 1u) & 7u);
+        if ((step & 1u) == 0u) {
+            ur_gba_pulse_tick_len(&a->ch1);
+            ur_gba_pulse_tick_len(&a->ch2);
+            ur_gba_wave_tick_len(&a->ch3);
+            ur_gba_noise_tick_len(&a->ch4);
+        }
+        if (step == 2u || step == 6u) {
+            ur_gba_pulse_tick_sweep(&a->ch1);
+        }
+        if (step == 7u) {
+            ur_gba_pulse_tick_env(&a->ch1);
+            ur_gba_pulse_tick_env(&a->ch2);
+            ur_gba_noise_tick_env(&a->ch4);
+        }
+    }
+    a->fs_sub = total;
+    ur_gba_audio_sync_soundcnt_x(a, io);
+}
+
+static inline void ur_gba_audio_emit_sample(UrGbaAudio *a, const uint8_t io[0x400u]) {
+    int16_t l = 0, r = 0;
+    if (a->master_enable) {
+        int32_t s1 = ur_gba_pulse_sample(&a->ch1);
+        int32_t s2 = ur_gba_pulse_sample(&a->ch2);
+        int32_t s3 = ur_gba_wave_sample(&a->ch3);
+        int32_t s4 = ur_gba_noise_sample(&a->ch4);
+        uint8_t nr51 = io[0x81];
+        int32_t psg_r = 0, psg_l = 0;
+        if ((nr51 & 0x01u) != 0u) psg_r += s1;
+        if ((nr51 & 0x02u) != 0u) psg_r += s2;
+        if ((nr51 & 0x04u) != 0u) psg_r += s3;
+        if ((nr51 & 0x08u) != 0u) psg_r += s4;
+        if ((nr51 & 0x10u) != 0u) psg_l += s1;
+        if ((nr51 & 0x20u) != 0u) psg_l += s2;
+        if ((nr51 & 0x40u) != 0u) psg_l += s3;
+        if ((nr51 & 0x80u) != 0u) psg_l += s4;
+
+        uint8_t nr50 = io[0x80];
+        psg_r *= (int32_t)(nr50 & 7u) + 1;
+        psg_l *= (int32_t)((nr50 >> 4) & 7u) + 1;
+
+        uint8_t psg_ratio = (uint8_t)(io[0x82] & 3u);
+        if (psg_ratio == 1u) { psg_l /= 2; psg_r /= 2; }
+        else if (psg_ratio == 0u) { psg_l /= 4; psg_r /= 4; }
+        else if (psg_ratio != 2u) { psg_l = 0; psg_r = 0; }
+        psg_l /= 2;
+        psg_r /= 2;
+
+        uint8_t cnt_h_hi = io[0x83];
+        int32_t dma_a = (int32_t)a->fifo[0].latched * (((io[0x82] & 0x04u) != 0u) ? 4 : 2);
+        int32_t dma_b = (int32_t)a->fifo[1].latched * (((io[0x82] & 0x08u) != 0u) ? 4 : 2);
+        int32_t left = psg_l;
+        int32_t right = psg_r;
+        if ((cnt_h_hi & 0x01u) != 0u) right += dma_a;
+        if ((cnt_h_hi & 0x02u) != 0u) left += dma_a;
+        if ((cnt_h_hi & 0x10u) != 0u) right += dma_b;
+        if ((cnt_h_hi & 0x20u) != 0u) left += dma_b;
+
+        int32_t bias = (int32_t)(((uint16_t)io[0x88] | ((uint16_t)io[0x89] << 8)) & 0x03FFu);
+        left += bias;
+        right += bias;
+        if (left < 0) left = 0; else if (left > 0x03FF) left = 0x03FF;
+        if (right < 0) right = 0; else if (right > 0x03FF) right = 0x03FF;
+        l = (int16_t)((left - 512) * 64);
+        r = (int16_t)((right - 512) * 64);
+    }
+    uint16_t ul = (uint16_t)l;
+    uint16_t ur = (uint16_t)r;
+    uint8_t frame[4] = {
+        (uint8_t)(ul & 0xFFu),
+        (uint8_t)((ul >> 8) & 0xFFu),
+        (uint8_t)(ur & 0xFFu),
+        (uint8_t)((ur >> 8) & 0xFFu)
+    };
+    ur_sha256_update(&a->pcm_sha, frame, 4u);
+    a->samples_generated++;
+    if (l != 0 || r != 0) {
+        a->non_silent_samples++;
+        uint16_t abs_l = (l < 0) ? (uint16_t)(-(int32_t)l) : (uint16_t)l;
+        uint16_t abs_r = (r < 0) ? (uint16_t)(-(int32_t)r) : (uint16_t)r;
+        uint16_t peak = (abs_l > abs_r) ? abs_l : abs_r;
+        if (peak > a->peak_abs) a->peak_abs = peak;
+    }
+}
+
+static inline void ur_gba_audio_emit_silent(UrGbaAudio *a, uint64_t count) {
+    static const uint8_t ZEROS[64] = {0};
+    if (count == 0ULL) return;
+    uint64_t rem = count * 4ULL;
+    while (rem >= 64ULL) {
+        ur_sha256_update(&a->pcm_sha, ZEROS, 64u);
+        rem -= 64ULL;
+    }
+    if (rem > 0ULL) {
+        ur_sha256_update(&a->pcm_sha, ZEROS, (size_t)rem);
+    }
+    a->samples_generated += count;
+}
+
+static inline void ur_gba_audio_summary(const UrGbaAudio *a, UrGbaAudioSummary *out) {
+    out->sample_rate_hz = (uint32_t)UR_GBA_AUDIO_SAMPLE_RATE_HZ;
+    out->samples_generated = a->samples_generated;
+    out->non_silent_samples = a->non_silent_samples;
+    out->peak_abs = a->peak_abs;
+    out->dma_fifo_a_refills = a->fifo[0].dma_refills;
+    out->dma_fifo_b_refills = a->fifo[1].dma_refills;
+    UrSha256 copy = a->pcm_sha;
+    ur_sha256_finish_hex(&copy, out->pcm_sha256);
+}
+
+typedef struct {
     uint8_t ewram[256u * 1024u];
     uint8_t iwram[32u * 1024u];
     uint8_t io[0x400u];
@@ -971,6 +1615,7 @@ typedef struct {
     uint32_t vblank_frames;
     uint16_t vcount;
     uint64_t cycles;
+    UrGbaAudio audio;
     bool enable_test_trap_mmio;
     UrTrapList traps;
 } UrGba;
@@ -984,6 +1629,8 @@ static inline void ur_gba_init(UrGba *g, const uint8_t *rom, size_t rom_len) {
     g->io[0x89] = 0x02u;
     g->io[0x130] = 0xFFu;
     g->io[0x131] = 0x03u;
+    g->audio.ch4.lfsr = 0x7FFFu;
+    ur_sha256_init(&g->audio.pcm_sha);
 }
 
 static inline void ur_gba_ram_sha256(const UrGba *g, char out_hex[65]) {
@@ -1144,6 +1791,53 @@ static inline void ur_gba_sync_timer_io(UrGba *g, size_t ch) {
     g->io[off + 1u] = (uint8_t)((g->timer_counter[ch] >> 8) & 0xFFu);
 }
 
+static inline uint64_t ur_gba_read(UrGba *g, uint64_t pc, uint64_t addr, UrWidth w);
+
+static inline bool ur_gba_run_sound_fifo_dma(UrGba *g, size_t fifo_idx, uint32_t fifo_addr) {
+    bool fired = false;
+    for (size_t ch = 1u; ch <= 2u; ch++) {
+        size_t base = 0xB0u + ch * 12u;
+        uint16_t cnt_h = (uint16_t)((uint16_t)g->io[base + 10u] | ((uint16_t)g->io[base + 11u] << 8));
+        if ((cnt_h & 0x8000u) == 0u || ((cnt_h >> 12) & 3u) != 3u) continue;
+        if ((g->dma_dad_cur[ch] & ~3u) != fifo_addr) continue;
+        uint16_t src_ctrl = (uint16_t)((cnt_h >> 7) & 3u);
+        int64_t src_delta = (src_ctrl == 1u) ? -4 : ((src_ctrl == 2u) ? 0 : 4);
+        uint64_t s_addr = (uint64_t)g->dma_sad_cur[ch];
+        for (int i = 0; i < 4; i++) {
+            uint32_t word = (uint32_t)ur_gba_read(g, 0ULL, s_addr & ~3ULL, UR_W32);
+            ur_gba_fifo_push_word(&g->audio.fifo[fifo_idx], word);
+            s_addr = (uint64_t)(uint32_t)((int64_t)s_addr + src_delta);
+        }
+        g->dma_sad_cur[ch] = (uint32_t)s_addr;
+        g->audio.fifo[fifo_idx].dma_refills++;
+        if ((cnt_h & 0x4000u) != 0u) {
+            g->io[0x203] |= (uint8_t)(1u << ch);
+        }
+        if ((cnt_h & 0x0200u) == 0u) {
+            g->io[base + 11u] &= (uint8_t)~0x80u;
+        }
+        fired = true;
+    }
+    return fired;
+}
+
+static inline void ur_gba_on_timer_overflow_audio(UrGba *g, size_t timer_ch, uint64_t overflows) {
+    if (!g->audio.master_enable || overflows == 0ULL) return;
+    size_t timers[2] = { (size_t)((g->io[0x83] >> 2) & 1u), (size_t)((g->io[0x83] >> 6) & 1u) };
+    uint32_t addrs[2] = { 0x040000A0u, 0x040000A4u };
+    for (size_t fi = 0u; fi < 2u; fi++) {
+        if (timers[fi] != timer_ch) continue;
+        for (uint64_t k = 0ULL; k < overflows; k++) {
+            bool need_dma = ur_gba_fifo_pop(&g->audio.fifo[fi]);
+            bool ran_dma = false;
+            if (need_dma) {
+                ran_dma = ur_gba_run_sound_fifo_dma(g, fi, addrs[fi]);
+            }
+            if (!ran_dma && g->audio.fifo[fi].len == 0u) break;
+        }
+    }
+}
+
 static inline void ur_gba_tick_timers(UrGba *g, uint64_t cycles) {
     uint64_t prev_overflows = 0ULL;
     for (size_t ch = 0u; ch < 4u; ch++) {
@@ -1181,6 +1875,9 @@ static inline void ur_gba_tick_timers(UrGba *g, uint64_t cycles) {
             prev_overflows = ov;
             if ((ctrl & 0x40u) != 0u) {
                 g->io[0x202] |= (uint8_t)(1u << (3u + ch));
+            }
+            if (ch == 0u || ch == 1u) {
+                ur_gba_on_timer_overflow_audio(g, ch, ov);
             }
         }
         ur_gba_sync_timer_io(g, ch);
@@ -1341,7 +2038,29 @@ static inline void ur_gba_advance_cycles(UrGba *g, uint64_t delta) {
         }
     }
 
-    ur_gba_tick_timers(g, delta);
+    if (g->audio.master_enable) {
+        uint64_t cur = prev;
+        uint64_t rem = delta;
+        while (rem > 0ULL) {
+            uint64_t to_sample = UR_GBA_CYCLES_PER_AUDIO_SAMPLE - (cur % UR_GBA_CYCLES_PER_AUDIO_SAMPLE);
+            uint64_t step = (rem < to_sample) ? rem : to_sample;
+            ur_gba_tick_timers(g, step);
+            ur_gba_audio_tick_psg(&g->audio, g->io, step);
+            cur += step;
+            rem -= step;
+            if ((cur % UR_GBA_CYCLES_PER_AUDIO_SAMPLE) == 0ULL) {
+                ur_gba_audio_emit_sample(&g->audio, g->io);
+            }
+        }
+    } else {
+        ur_gba_tick_timers(g, delta);
+        uint64_t prev_samples = prev / UR_GBA_CYCLES_PER_AUDIO_SAMPLE;
+        uint64_t next_samples = next / UR_GBA_CYCLES_PER_AUDIO_SAMPLE;
+        uint64_t sc = (next_samples >= prev_samples) ? (next_samples - prev_samples) : 0ULL;
+        if (sc > 0ULL) {
+            ur_gba_audio_emit_silent(&g->audio, sc);
+        }
+    }
 }
 
 static inline void ur_gba_tick(UrGba *g, uint64_t steps) {
@@ -1379,9 +2098,18 @@ static inline void ur_gba_write(UrGba *g, uint64_t pc, uint64_t addr, UrWidth w,
             old_timer_en[ch] = (g->timer_ctrl[ch] & 0x80u) != 0u;
             old_dma_en[ch] = (g->io[0xB0u + ch * 12u + 11u] & 0x80u) != 0u;
         }
+        size_t write_end = off + n;
+        if (write_end > sizeof(g->io)) write_end = sizeof(g->io);
+        if (off < 0xA8u && write_end > 0x60u) {
+            uint8_t tmp[8];
+            for (size_t i = 0u; i < n && i < 8u; i++) tmp[i] = (uint8_t)((val >> (i * 8u)) & 0xFFu);
+            size_t lo = (off > 0x60u) ? off : 0x60u;
+            size_t hi = (write_end < 0xA8u) ? write_end : 0xA8u;
+            ur_gba_audio_write_io(&g->audio, g->io, lo, tmp + (lo - off), hi - lo);
+        }
         for (size_t i = 0; i < n; i++) {
             size_t idx = off + i;
-            if (idx >= sizeof(g->io)) continue;
+            if (idx >= sizeof(g->io) || (idx >= 0x60u && idx < 0xA8u)) continue;
             uint8_t b = (uint8_t)((val >> (i * 8u)) & 0xFFu);
             if (idx == 0x04u) {
                 g->io[0x04] = (uint8_t)((g->io[0x04] & 0x07u) | (b & 0xF8u));
@@ -1425,7 +2153,15 @@ static inline void ur_gba_write(UrGba *g, uint64_t pc, uint64_t addr, UrWidth w,
                 if (timing == 0u) {
                     ur_gba_run_dma_ch(g, ch, 0u);
                 } else if (timing == 3u) {
-                    ur_gba_record_mmio_trap(g, pc, UR_GBA_IO_BASE + (uint64_t)base + 10ULL, "dma_timing_3", ur_dma_timing3_hint(ch));
+                    uint32_t dad_aligned = g->dma_dad_cur[ch] & ~3u;
+                    bool is_fifo_dst = (ch == 1u || ch == 2u)
+                        && (dad_aligned == 0x040000A0u || dad_aligned == 0x040000A4u);
+                    if (is_fifo_dst) {
+                        g->io[base + 10u] = (uint8_t)((g->io[base + 10u] & ~0x60u) | 0x40u);
+                        g->io[base + 11u] |= 0x04u;
+                    } else {
+                        ur_gba_record_mmio_trap(g, pc, UR_GBA_IO_BASE + (uint64_t)base + 10ULL, "dma_timing_3", ur_dma_timing3_hint(ch));
+                    }
                 }
             }
         }
@@ -1650,9 +2386,7 @@ static inline void ur_gba_swi(UrGba *g, uint64_t pc, uint32_t swi_num, UrCpu *cp
             if ((flags & 0x10u) != 0u) memset(g->oam, 0, sizeof(g->oam));
             if ((flags & 0x20u) != 0u) memset(g->io + 0x120, 0, 0x10u);
             if ((flags & 0x40u) != 0u) {
-                memset(g->io + 0x60, 0, 0x48u);
-                g->io[0x88] = 0x00u;
-                g->io[0x89] = 0x02u;
+                ur_gba_audio_reset_regs(&g->audio, g->io);
             }
             if ((flags & 0x80u) != 0u) {
                 memset(g->io, 0, 0x60u);
@@ -2569,6 +3303,7 @@ static inline void ur_print_report_json(
     const uint8_t *stdout_buf,
     size_t stdout_len,
     const UrFramebuffer *fb,
+    const UrGbaAudioSummary *audio,
     const UrTrapList *traps
 ) {
     printf("{\n");
@@ -2625,6 +3360,19 @@ static inline void ur_print_report_json(
         printf("  },\n");
     } else {
         printf(",\n  \"framebuffer\": null,\n");
+    }
+    if (audio) {
+        printf("  \"audio\": {\n");
+        printf("    \"sample_rate_hz\": %u,\n", audio->sample_rate_hz);
+        printf("    \"samples_generated\": %llu,\n", (unsigned long long)audio->samples_generated);
+        printf("    \"non_silent_samples\": %llu,\n", (unsigned long long)audio->non_silent_samples);
+        printf("    \"peak_abs\": %u,\n", (unsigned int)audio->peak_abs);
+        printf("    \"dma_fifo_a_refills\": %llu,\n", (unsigned long long)audio->dma_fifo_a_refills);
+        printf("    \"dma_fifo_b_refills\": %llu,\n", (unsigned long long)audio->dma_fifo_b_refills);
+        printf("    \"pcm_sha256\": \"%s\"\n", audio->pcm_sha256);
+        printf("  },\n");
+    } else {
+        printf("  \"audio\": null,\n");
     }
     printf("  \"traps\": [");
     for (size_t i = 0; i < traps->len; i++) {

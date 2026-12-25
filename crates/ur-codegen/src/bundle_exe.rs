@@ -224,6 +224,10 @@ pub fn maybe_run_embedded_bundle() -> Result<bool, String> {
             ("final_regs", regs_json),
             ("ram_sha256", JsonValue::String(report.ram_sha256)),
             ("framebuffer", fb_json),
+            (
+                "audio",
+                report.audio.as_ref().map(|a| a.to_json()).unwrap_or(JsonValue::Null),
+            ),
             ("traps", traps_json),
         ]);
         println!("{}", obj.to_json_pretty());

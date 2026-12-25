@@ -2,6 +2,7 @@
 
 use crate::cpu::{sign_extend, CpuState};
 use crate::platform::gba::{gba_step_irq_hook, GbaPlatform, ROM_BASE};
+use crate::platform::gba_audio::AudioSummary;
 use crate::platform::posix_orbis::{AbiMode, PosixOrbisPlatform, INITIAL_RSP};
 use crate::stop_analysis::{analyze_elf_stop, analyze_gba_stop, StopAnalysis, TailRead};
 use crate::trap::{HardwareGap, PlatformEvent, ShimTrap, TrapKind};
@@ -104,6 +105,7 @@ pub struct RunReport {
     pub final_regs: Vec<(String, String)>,
     pub ram_sha256: String,
     pub framebuffer: Option<FramebufferSummary>,
+    pub audio: Option<AudioSummary>,
     pub trace: Vec<TraceEntry>,
     pub tail_trace: Vec<TraceEntry>,
     pub hot_blocks: Vec<(u64, u64)>,
@@ -197,6 +199,13 @@ impl RunReport {
             ("final_regs", regs_json),
             ("ram_sha256", JsonValue::String(self.ram_sha256.clone())),
             ("framebuffer", fb_json),
+            (
+                "audio",
+                self.audio
+                    .as_ref()
+                    .map(|a| a.to_json())
+                    .unwrap_or(JsonValue::Null),
+            ),
             ("trace", map_trace(&self.trace)),
             ("tail_trace", map_trace(&self.tail_trace)),
             ("hot_blocks", hot_json),
@@ -533,6 +542,7 @@ fn run_gba(target: &LoadedTarget, rom: Vec<u8>, cfg: &RunConfig) -> DiagnosticRu
         final_regs: cpu.snapshot_regs(),
         ram_sha256: gba.ram_sha256_hex(),
         framebuffer: fb_sum,
+        audio: Some(gba.audio_summary()),
         trace,
         tail_trace: tail_vec,
         hot_blocks: top_hot_blocks(&block_hits, 8),
@@ -647,6 +657,7 @@ fn run_elf(
         final_regs: cpu.snapshot_regs(),
         ram_sha256: plat.ram_sha256_hex(),
         framebuffer: fb_sum,
+        audio: None,
         trace,
         tail_trace: tail_vec,
         hot_blocks: top_hot_blocks(&block_hits, 8),

@@ -821,6 +821,7 @@ fn diagnose_one_target(
         aot_error: aot_error.as_deref(),
         framebuffer: fb.as_ref(),
         shareable: opts.shareable,
+        correctness: None,
     });
 
     if let Some(d) = out_dir {

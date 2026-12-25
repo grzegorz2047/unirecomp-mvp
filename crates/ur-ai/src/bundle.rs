@@ -15,6 +15,7 @@ pub enum CheckStatus {
     Warn,
     Fail,
     Skip,
+    NotChecked,
 }
 
 impl CheckStatus {
@@ -24,6 +25,7 @@ impl CheckStatus {
             CheckStatus::Warn => "WARN",
             CheckStatus::Fail => "FAIL",
             CheckStatus::Skip => "SKIP",
+            CheckStatus::NotChecked => "NOT CHECKED",
         }
     }
 
@@ -33,6 +35,24 @@ impl CheckStatus {
             CheckStatus::Warn => "warn",
             CheckStatus::Fail => "fail",
             CheckStatus::Skip => "skip",
+            CheckStatus::NotChecked => "not_checked",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ExternalCorrectness {
+    pub status: CheckStatus,
+    pub oracle: Option<String>,
+    pub detail: String,
+}
+
+impl ExternalCorrectness {
+    pub fn not_checked() -> Self {
+        Self {
+            status: CheckStatus::NotChecked,
+            oracle: None,
+            detail: "correctness: NOT CHECKED (no external hardware test ROM or mGBA oracle compared; parity only checks agreement between internal backends)".into(),
         }
     }
 }
@@ -66,6 +86,7 @@ pub struct DiagnosticInput<'a> {
     pub aot_error: Option<&'a str>,
     pub framebuffer: Option<&'a Framebuffer>,
     pub shareable: bool,
+    pub correctness: Option<&'a ExternalCorrectness>,
 }
 
 pub fn sanitize_shareable_path(raw: &str) -> String {
@@ -144,6 +165,7 @@ pub fn build_review_bundle(
         aot_error: None,
         framebuffer: None,
         shareable: false,
+        correctness: None,
     })
 }
 
@@ -174,6 +196,12 @@ pub fn build_diagnostic_bundle(input: &DiagnosticInput<'_>) -> ReviewBundle {
     // 6. framebuffer_render
     checks.push(evaluate_framebuffer(input.framebuffer, input.interp_report));
 
+    // 7. external_correctness (distinct from internal backend parity)
+    let (correctness_check, correctness_json) = evaluate_external_correctness(input.correctness);
+    let correctness_status = correctness_check.status;
+    checks.push(correctness_check);
+
+    let parity_status = compute_parity_status(&checks);
     let overall_status = compute_overall_status(&checks);
 
     let grid_4x4 = input
@@ -228,6 +256,9 @@ pub fn build_diagnostic_bundle(input: &DiagnosticInput<'_>) -> ReviewBundle {
         ("schema_version", JsonValue::String("unirecomp.diagnostic.v2".into())),
         ("shareable", JsonValue::Bool(input.shareable)),
         ("overall_status", JsonValue::String(overall_status.as_lower().to_string())),
+        ("parity_status", JsonValue::String(parity_status.as_lower().to_string())),
+        ("correctness_status", JsonValue::String(correctness_status.as_lower().to_string())),
+        ("correctness", correctness_json),
         (
             "stop_analysis",
             input
@@ -401,14 +432,21 @@ pub fn build_suite_index(
     }
 
     let _ = writeln!(md, "\n## Target Scorecard\n");
-    let _ = writeln!(md, "| Target | Kind | Overall | Steps | Traps | FB SHA-256 | Files |");
-    let _ = writeln!(md, "| --- | --- | --- | ---: | ---: | --- | --- |");
+    let _ = writeln!(md, "| Target | Kind | Overall | Parity | Correctness | Steps | Traps | FB SHA-256 | Files |");
+    let _ = writeln!(md, "| --- | --- | --- | --- | --- | ---: | ---: | --- | --- |");
 
     let mut json_entries = Vec::with_capacity(entries.len());
     let mut overall = CheckStatus::Pass;
 
     for e in entries {
         overall = merge_status(overall, e.overall_status);
+        let entry_parity = compute_parity_status(&e.checks);
+        let entry_correctness = e
+            .checks
+            .iter()
+            .find(|c| c.name == "external_correctness")
+            .map(|c| c.status)
+            .unwrap_or(CheckStatus::NotChecked);
         let steps_s = e.steps.map(|s| s.to_string()).unwrap_or_else(|| "n/a".into());
         let sha_short = e
             .fb_sha
@@ -429,10 +467,12 @@ pub fn build_suite_index(
         }
         let _ = writeln!(
             md,
-            "| **{}** | `{}` | `{}` | {} | {} | {} | {} |",
+            "| **{}** | `{}` | `{}` | `{}` | `{}` | {} | {} | {} | {} |",
             e.label,
             e.target_kind,
             e.overall_status.as_str(),
+            entry_parity.as_str(),
+            entry_correctness.as_str(),
             steps_s,
             e.traps,
             sha_short,
@@ -444,6 +484,8 @@ pub fn build_suite_index(
             ("label", JsonValue::String(e.label.clone())),
             ("target_kind", JsonValue::String(e.target_kind.clone())),
             ("overall_status", JsonValue::String(e.overall_status.as_lower().to_string())),
+            ("parity_status", JsonValue::String(entry_parity.as_lower().to_string())),
+            ("correctness_status", JsonValue::String(entry_correctness.as_lower().to_string())),
             ("report_path", JsonValue::String(e.report_rel_path.clone())),
             ("bundle_path", JsonValue::String(e.bundle_rel_path.clone())),
             (
@@ -933,6 +975,58 @@ fn evaluate_framebuffer(
     }
 }
 
+fn evaluate_external_correctness(
+    corr: Option<&ExternalCorrectness>,
+) -> (DiagnosticCheck, JsonValue) {
+    let owned_default;
+    let c = match corr {
+        Some(explicit) => explicit,
+        None => {
+            owned_default = ExternalCorrectness::not_checked();
+            &owned_default
+        }
+    };
+    let check = DiagnosticCheck {
+        name: "external_correctness".into(),
+        status: c.status,
+        detail: c.detail.clone(),
+    };
+    let json = JsonValue::obj(vec![
+        ("status", JsonValue::String(c.status.as_str().to_string())),
+        (
+            "oracle",
+            c.oracle
+                .clone()
+                .map(JsonValue::String)
+                .unwrap_or(JsonValue::Null),
+        ),
+        ("detail", JsonValue::String(c.detail.clone())),
+    ]);
+    (check, json)
+}
+
+fn compute_parity_status(checks: &[DiagnosticCheck]) -> CheckStatus {
+    let mut saw_pass = false;
+    let mut saw_warn = false;
+    for c in checks {
+        if c.name == "native_jit_parity" || c.name == "aot_c11_parity" {
+            match c.status {
+                CheckStatus::Fail => return CheckStatus::Fail,
+                CheckStatus::Warn => saw_warn = true,
+                CheckStatus::Pass => saw_pass = true,
+                CheckStatus::Skip | CheckStatus::NotChecked => {}
+            }
+        }
+    }
+    if saw_warn {
+        CheckStatus::Warn
+    } else if saw_pass {
+        CheckStatus::Pass
+    } else {
+        CheckStatus::Skip
+    }
+}
+
 fn compute_overall_status(checks: &[DiagnosticCheck]) -> CheckStatus {
     let mut overall = CheckStatus::Pass;
     for c in checks {
@@ -972,6 +1066,22 @@ fn format_report_markdown(
             "> Shareable mode: user paths redacted; `aot/`, `lifted_ir.txt`, and framebuffer images omitted.\n"
         );
     }
+    let parity_status = compute_parity_status(checks);
+    let corr_chk = checks.iter().find(|c| c.name == "external_correctness");
+    let corr_status = corr_chk.map(|c| c.status).unwrap_or(CheckStatus::NotChecked);
+    let corr_detail = corr_chk
+        .map(|c| c.detail.as_str())
+        .unwrap_or("correctness: NOT CHECKED");
+    let _ = writeln!(
+        md,
+        "- **Parity:** `{}` (Interpreter vs JIT vs AOT C11 — internal backend agreement only)",
+        parity_status.as_str()
+    );
+    let _ = writeln!(
+        md,
+        "- **Correctness:** `{}` — {corr_detail}\n",
+        corr_status.as_str()
+    );
 
     // 0. Why Is the Program Stopped?
     let _ = writeln!(md, "## 0. Why Is the Program Stopped?\n");
@@ -1127,6 +1237,11 @@ fn format_report_markdown(
 
     // 4. Multi-Backend Parity Matrix
     let _ = writeln!(md, "\n## 4. Multi-Backend Parity Matrix");
+    let _ = writeln!(
+        md,
+        "\n> Note: **parity** only verifies agreement across UniRecomp backends (shared lifter/runtime bugs pass parity). External hardware **correctness** is tracked separately (`correctness: {}`).",
+        corr_status.as_str()
+    );
     if let Some(r) = input.interp_report {
         let _ = writeln!(
             md,

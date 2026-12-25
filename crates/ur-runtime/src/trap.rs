@@ -52,6 +52,32 @@ impl ShimTrap {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct PlatformEvent {
+    pub kind: String,
+    pub address_or_id: u64,
+    pub name: String,
+    pub count: u64,
+    pub last_value: Option<u64>,
+}
+
+impl PlatformEvent {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("kind", JsonValue::String(self.kind.clone())),
+            ("address_or_id", JsonValue::String(format!("0x{:x}", self.address_or_id))),
+            ("name", JsonValue::String(self.name.clone())),
+            ("count", JsonValue::Number(self.count as f64)),
+            (
+                "last_value",
+                self.last_value
+                    .map(|v| JsonValue::String(format!("0x{v:x}")))
+                    .unwrap_or(JsonValue::Null),
+            ),
+        ])
+    }
+}
+
 pub fn gba_mmio_hint(addr: u64) -> &'static str {
     match addr {
         0x0400_0000 => "DISPCNT (LCD Control)",

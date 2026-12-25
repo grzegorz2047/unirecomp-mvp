@@ -1,7 +1,7 @@
 //! Sparse 64-bit POSIX / Orbis HLE runtime for unencrypted ELF64 executables and PKG eboots.
 
 use crate::cpu::CpuState;
-use crate::trap::{linux_syscall_hint, orbis_syscall_hint, ShimTrap, TrapKind};
+use crate::trap::{linux_syscall_hint, orbis_syscall_hint, PlatformEvent, ShimTrap, TrapKind};
 use std::collections::BTreeMap;
 use ur_core::formats::elf::Elf64Info;
 use ur_core::image::Framebuffer;
@@ -34,6 +34,7 @@ pub struct PosixOrbisPlatform {
     pub stdout: Vec<u8>,
     pub framebuffer: Option<Framebuffer>,
     pub traps: Vec<ShimTrap>,
+    pub events: BTreeMap<(String, u64), PlatformEvent>,
 }
 
 impl PosixOrbisPlatform {
@@ -45,6 +46,7 @@ impl PosixOrbisPlatform {
             stdout: Vec::new(),
             framebuffer: None,
             traps: Vec::new(),
+            events: BTreeMap::new(),
         };
 
         for seg in &elf.segments {
@@ -72,6 +74,27 @@ impl PosixOrbisPlatform {
         }
 
         p
+    }
+
+    fn record_event(&mut self, id: u64, name: &str, val: Option<u64>) {
+        let key = ("syscall".to_string(), id);
+        if let Some(ev) = self.events.get_mut(&key) {
+            ev.count += 1;
+            if val.is_some() {
+                ev.last_value = val;
+            }
+        } else {
+            self.events.insert(
+                key,
+                PlatformEvent {
+                    kind: "syscall".to_string(),
+                    address_or_id: id,
+                    name: name.to_string(),
+                    count: 1,
+                    last_value: val,
+                },
+            );
+        }
     }
 
     pub fn read_byte_pure(&self, addr: u64) -> Option<u8> {
@@ -120,6 +143,7 @@ impl PosixOrbisPlatform {
                     if rdi == 1 || rdi == 2 {
                         self.stdout.extend_from_slice(&buf);
                     }
+                    self.record_event(num, "sys_write", Some(buf.len() as u64));
                     cpu.write_reg(RegId::Guest(0), Width::W64, buf.len() as u64);
                 }
                 9 => {
@@ -127,9 +151,11 @@ impl PosixOrbisPlatform {
                     let len = (rsi.max(PAGE_SIZE) + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
                     let base = self.heap_cursor;
                     self.heap_cursor = self.heap_cursor.wrapping_add(len);
+                    self.record_event(num, "sys_mmap", Some(len));
                     cpu.write_reg(RegId::Guest(0), Width::W64, base);
                 }
                 60 | 231 => {
+                    self.record_event(num, "sys_exit", Some(rdi));
                     cpu.halted = true;
                     cpu.exit_code = Some(rdi as i64);
                     cpu.halt_reason = Some(format!("linux sys_exit({rdi})"));
@@ -139,6 +165,7 @@ impl PosixOrbisPlatform {
             AbiMode::OrbisFreeBsd => match num {
                 1 => {
                     // FreeBSD/Orbis sys_exit(status)
+                    self.record_event(num, "sys_exit", Some(rdi));
                     cpu.halted = true;
                     cpu.exit_code = Some(rdi as i64);
                     cpu.halt_reason = Some(format!("orbis sys_exit({rdi})"));
@@ -152,12 +179,14 @@ impl PosixOrbisPlatform {
                     if rdi == 1 || rdi == 2 {
                         self.stdout.extend_from_slice(&buf);
                     }
+                    self.record_event(num, "sys_write", Some(buf.len() as u64));
                     cpu.write_reg(RegId::Guest(0), Width::W64, buf.len() as u64);
                 }
                 477 => {
                     let len = (rsi.max(PAGE_SIZE) + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
                     let base = self.heap_cursor;
                     self.heap_cursor = self.heap_cursor.wrapping_add(len);
+                    self.record_event(num, "sys_mmap", Some(len));
                     cpu.write_reg(RegId::Guest(0), Width::W64, base);
                 }
                 0x2000 => {
@@ -172,6 +201,7 @@ impl PosixOrbisPlatform {
                     if let Some(fb) = Framebuffer::from_rgb(w, h, rgb) {
                         self.framebuffer = Some(fb);
                     }
+                    self.record_event(num, "unirecomp_fb_present", Some(((w as u64) << 16) | (h as u64)));
                     cpu.write_reg(RegId::Guest(0), Width::W64, 0);
                 }
                 _ => self.record_syscall_trap(guest_pc, num, rdi, rsi, rdx, r10),

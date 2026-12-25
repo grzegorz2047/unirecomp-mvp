@@ -8,3 +8,4 @@ license.workspace = true
 ur-core = { path = "../ur-core" }
 ur-ir = { path = "../ur-ir" }
 ur-runtime = { path = "../ur-runtime" }
+ur-codegen = { path = "../ur-codegen" }

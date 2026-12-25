@@ -1,29 +1,202 @@
-//! Build structured JSON bundles and Markdown prompts for human or local-AI review.
+//! Deep diagnostic pack generator for humans and local AI sessions (`unirecomp.diagnostic.v2`).
 
+use std::collections::BTreeSet;
 use std::fmt::Write;
+use ur_codegen::{CompilerProbe, DifferentialResult, RecompileResult};
 use ur_core::formats::detect::LoadedTarget;
+use ur_core::image::Framebuffer;
 use ur_core::json::JsonValue;
-use ur_ir::IrProgram;
+use ur_ir::{IrOp, IrProgram};
 use ur_runtime::RunReport;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckStatus {
+    Pass,
+    Warn,
+    Fail,
+    Skip,
+}
+
+impl CheckStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CheckStatus::Pass => "PASS",
+            CheckStatus::Warn => "WARN",
+            CheckStatus::Fail => "FAIL",
+            CheckStatus::Skip => "SKIP",
+        }
+    }
+
+    pub fn as_lower(&self) -> &'static str {
+        match self {
+            CheckStatus::Pass => "pass",
+            CheckStatus::Warn => "warn",
+            CheckStatus::Fail => "fail",
+            CheckStatus::Skip => "skip",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DiagnosticCheck {
+    pub name: String,
+    pub status: CheckStatus,
+    pub detail: String,
+}
+
+impl DiagnosticCheck {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("name", JsonValue::String(self.name.clone())),
+            ("status", JsonValue::String(self.status.as_lower().to_string())),
+            ("detail", JsonValue::String(self.detail.clone())),
+        ])
+    }
+}
+
+pub struct DiagnosticInput<'a> {
+    pub target: &'a LoadedTarget,
+    pub ir: Option<&'a IrProgram>,
+    pub interp_report: Option<&'a RunReport>,
+    pub interp_error: Option<&'a str>,
+    pub jit_report: Option<&'a RunReport>,
+    pub jit_error: Option<&'a str>,
+    pub aot_result: Option<&'a RecompileResult>,
+    pub aot_diff: Option<&'a DifferentialResult>,
+    pub aot_error: Option<&'a str>,
+    pub framebuffer: Option<&'a Framebuffer>,
+}
+
 pub struct ReviewBundle {
+    pub overall_status: CheckStatus,
+    pub checks: Vec<DiagnosticCheck>,
     pub json: JsonValue,
     pub prompt_md: String,
 }
 
+pub struct SuiteEntrySummary {
+    pub id: String,
+    pub label: String,
+    pub target_kind: String,
+    pub overall_status: CheckStatus,
+    pub report_rel_path: String,
+    pub bundle_rel_path: String,
+    pub fb_rel_path: Option<String>,
+    pub aot_c_rel_path: Option<String>,
+    pub checks: Vec<DiagnosticCheck>,
+    pub steps: Option<u64>,
+    pub traps: usize,
+    pub fb_sha: Option<String>,
+}
+
+/// Backwards-compatible wrapper around `build_diagnostic_bundle`.
 pub fn build_review_bundle(
     target: &LoadedTarget,
     ir: Option<&IrProgram>,
     report: &RunReport,
 ) -> ReviewBundle {
-    let ir_json = ir.map(|p| p.to_json()).unwrap_or(JsonValue::Null);
+    build_diagnostic_bundle(&DiagnosticInput {
+        target,
+        ir,
+        interp_report: Some(report),
+        interp_error: None,
+        jit_report: None,
+        jit_error: None,
+        aot_result: None,
+        aot_diff: None,
+        aot_error: None,
+        framebuffer: None,
+    })
+}
+
+pub fn build_diagnostic_bundle(input: &DiagnosticInput<'_>) -> ReviewBundle {
+    let target = input.target;
+    let mut checks = Vec::new();
+
+    // 1. container_headers
+    let header_check = evaluate_container_headers(target);
+    checks.push(header_check);
+
+    // 2. static_ir_lifting
+    let unsupported_ops = collect_unsupported_ops(input.ir);
+    checks.push(evaluate_static_ir(input.ir, &unsupported_ops));
+
+    // 3. interpreter_runtime
+    checks.push(evaluate_interpreter(input.interp_report, input.interp_error));
+
+    // 4. native_jit_parity (includes full final_regs & flags comparison!)
+    let (jit_check, jit_parity_json, reg_diffs) =
+        evaluate_jit_parity(input.interp_report, input.jit_report, input.jit_error);
+    checks.push(jit_check);
+
+    // 5. aot_c11_parity
+    let aot_check = evaluate_aot_parity(input.aot_result, input.aot_diff, input.aot_error);
+    checks.push(aot_check);
+
+    // 6. framebuffer_render
+    checks.push(evaluate_framebuffer(input.framebuffer, input.interp_report));
+
+    let overall_status = compute_overall_status(&checks);
+
+    let grid_4x4 = input
+        .framebuffer
+        .map(|fb| fb.grid_summary(4, 4))
+        .unwrap_or_default();
+    let ascii_24x8 = input
+        .framebuffer
+        .map(|fb| fb.ascii_preview(24, 8))
+        .unwrap_or_default();
+
+    let grid_json = JsonValue::Array(
+        grid_4x4
+            .iter()
+            .map(|c| {
+                JsonValue::obj(vec![
+                    ("row", JsonValue::Number(c.row as f64)),
+                    ("col", JsonValue::Number(c.col as f64)),
+                    ("avg_r", JsonValue::Number(c.avg_r as f64)),
+                    ("avg_g", JsonValue::Number(c.avg_g as f64)),
+                    ("avg_b", JsonValue::Number(c.avg_b as f64)),
+                    ("fill_pct", JsonValue::Number(c.fill_pct as f64)),
+                ])
+            })
+            .collect(),
+    );
+
+    let unsupported_json = JsonValue::Array(
+        unsupported_ops
+            .iter()
+            .map(|(pc, hex, reason)| {
+                JsonValue::obj(vec![
+                    ("addr", JsonValue::String(format!("0x{pc:x}"))),
+                    ("bytes", JsonValue::String(hex.clone())),
+                    ("reason", JsonValue::String(reason.clone())),
+                ])
+            })
+            .collect(),
+    );
+
+    let aot_json = match (input.aot_result, input.aot_diff, input.aot_error) {
+        (Some(res), Some(diff), _) => JsonValue::obj(vec![
+            ("recompile", res.to_json()),
+            ("differential_verify", diff.to_json()),
+        ]),
+        (Some(res), None, None) => JsonValue::obj(vec![("recompile", res.to_json())]),
+        (_, _, Some(err)) => JsonValue::obj(vec![("error", JsonValue::String(err.to_string()))]),
+        _ => JsonValue::Null,
+    };
+
     let json = JsonValue::obj(vec![
-        ("schema_version", JsonValue::String("unirecomp.review.v1".into())),
+        ("schema_version", JsonValue::String("unirecomp.diagnostic.v2".into())),
+        ("overall_status", JsonValue::String(overall_status.as_lower().to_string())),
+        (
+            "scorecard",
+            JsonValue::Array(checks.iter().map(|c| c.to_json()).collect()),
+        ),
         ("target", target.to_json()),
-        ("run_report", report.to_json()),
         (
             "static_ir_summary",
-            match ir {
+            match input.ir {
                 Some(p) => JsonValue::obj(vec![
                     ("arch", JsonValue::String(p.arch.as_str().to_string())),
                     ("blocks", JsonValue::Number(p.blocks.len() as f64)),
@@ -34,18 +207,574 @@ pub fn build_review_bundle(
                 None => JsonValue::Null,
             },
         ),
-        ("static_ir_preview", ir_json),
+        ("unsupported_opcodes", unsupported_json),
+        (
+            "interpreter_report",
+            input
+                .interp_report
+                .map(|r| r.to_json())
+                .unwrap_or(JsonValue::Null),
+        ),
+        (
+            "interpreter_error",
+            input
+                .interp_error
+                .map(|s| JsonValue::String(s.to_string()))
+                .unwrap_or(JsonValue::Null),
+        ),
+        ("jit_parity", jit_parity_json),
+        ("aot_c11", aot_json),
+        ("framebuffer_grid_4x4", grid_json),
+        (
+            "framebuffer_ascii_24x8",
+            if ascii_24x8.is_empty() {
+                JsonValue::Null
+            } else {
+                JsonValue::String(ascii_24x8.clone())
+            },
+        ),
+        (
+            "static_ir_preview",
+            input.ir.map(|p| p.to_json()).unwrap_or(JsonValue::Null),
+        ),
     ]);
 
-    let mut md = String::new();
-    let _ = writeln!(md, "# UniRecomp Build & Shim Review Request\n");
-    let _ = writeln!(md, "You are reviewing an automated lift/execution report from **UniRecomp MVP**.");
-    let _ = writeln!(md, "Analyze the target format detection, UniIR lifting coverage, execution trace, and any trapped MMIO/syscall/opcode gaps.\n");
+    let prompt_md = format_report_markdown(
+        overall_status,
+        &checks,
+        input,
+        &unsupported_ops,
+        &reg_diffs,
+        &grid_4x4,
+        &ascii_24x8,
+    );
 
-    let _ = writeln!(md, "## 1. Target Summary");
+    ReviewBundle {
+        overall_status,
+        checks,
+        json,
+        prompt_md,
+    }
+}
+
+pub fn build_suite_index(
+    version: &str,
+    os: &str,
+    arch: &str,
+    jit_ok: bool,
+    jit_status: &str,
+    compilers: &[CompilerProbe],
+    entries: &[SuiteEntrySummary],
+) -> (String, JsonValue) {
+    let mut md = String::new();
+    let _ = writeln!(md, "# UniRecomp v{version} Diagnostic Build Pack\n");
+    let _ = writeln!(
+        md,
+        "This self-contained diagnostic pack is designed for direct review in a **local AI session** (or by a human engineer). Start here, then open any per-target `REPORT.md`, `diagnostic_bundle.json`, `lifted_ir.txt`, `framebuffer.bmp`, or `aot/recomp.c` linked below.\n"
+    );
+
+    let _ = writeln!(md, "## Host Environment");
+    let _ = writeln!(md, "- **OS / Arch:** `{os}` / `{arch}`");
+    let _ = writeln!(
+        md,
+        "- **Native x86-64 JIT:** `{}` — {jit_status}",
+        if jit_ok { "OK" } else { "UNAVAILABLE" }
+    );
+    if compilers.is_empty() {
+        let _ = writeln!(md, "- **C11 Compilers:** none detected (zero-compiler JIT fallback active)");
+    } else {
+        let _ = writeln!(md, "- **C11 Compilers ({}):**", compilers.len());
+        for c in compilers {
+            let _ = writeln!(md, "  - `{}` `{}` ({})", c.kind.as_str(), c.path, c.source);
+        }
+    }
+
+    let _ = writeln!(md, "\n## Target Scorecard\n");
+    let _ = writeln!(md, "| Target | Kind | Overall | Steps | Traps | FB SHA-256 | Files |");
+    let _ = writeln!(md, "| --- | --- | --- | ---: | ---: | --- | --- |");
+
+    let mut json_entries = Vec::with_capacity(entries.len());
+    let mut overall = CheckStatus::Pass;
+
+    for e in entries {
+        overall = merge_status(overall, e.overall_status);
+        let steps_s = e.steps.map(|s| s.to_string()).unwrap_or_else(|| "n/a".into());
+        let sha_short = e
+            .fb_sha
+            .as_deref()
+            .map(|s| if s.len() > 12 { format!("`{}...`", &s[..12]) } else { format!("`{s}`") })
+            .unwrap_or_else(|| "—".into());
+        let mut links = vec![
+            format!("[REPORT.md]({})", e.report_rel_path),
+            format!("[json]({})", e.bundle_rel_path),
+        ];
+        if let Some(fb) = &e.fb_rel_path {
+            links.push(format!("[bmp]({fb})"));
+        }
+        if let Some(c) = &e.aot_c_rel_path {
+            links.push(format!("[recomp.c]({c})"));
+        }
+        let _ = writeln!(
+            md,
+            "| **{}** | `{}` | `{}` | {} | {} | {} | {} |",
+            e.label,
+            e.target_kind,
+            e.overall_status.as_str(),
+            steps_s,
+            e.traps,
+            sha_short,
+            links.join(" · ")
+        );
+
+        json_entries.push(JsonValue::obj(vec![
+            ("id", JsonValue::String(e.id.clone())),
+            ("label", JsonValue::String(e.label.clone())),
+            ("target_kind", JsonValue::String(e.target_kind.clone())),
+            ("overall_status", JsonValue::String(e.overall_status.as_lower().to_string())),
+            ("report_path", JsonValue::String(e.report_rel_path.clone())),
+            ("bundle_path", JsonValue::String(e.bundle_rel_path.clone())),
+            (
+                "fb_path",
+                e.fb_rel_path.clone().map(JsonValue::String).unwrap_or(JsonValue::Null),
+            ),
+            (
+                "aot_c_path",
+                e.aot_c_rel_path.clone().map(JsonValue::String).unwrap_or(JsonValue::Null),
+            ),
+            (
+                "steps",
+                e.steps.map(|s| JsonValue::Number(s as f64)).unwrap_or(JsonValue::Null),
+            ),
+            ("traps", JsonValue::Number(e.traps as f64)),
+            (
+                "fb_sha256",
+                e.fb_sha.clone().map(JsonValue::String).unwrap_or(JsonValue::Null),
+            ),
+            (
+                "checks",
+                JsonValue::Array(e.checks.iter().map(|c| c.to_json()).collect()),
+            ),
+        ]));
+    }
+
+    let _ = writeln!(md, "\n## Suggested Prompt for Your Local AI Session\n");
+    let _ = writeln!(md, "```text");
+    let _ = writeln!(
+        md,
+        "Read INDEX.md and each target's REPORT.md (plus lifted_ir.txt / aot/recomp.c as needed)."
+    );
+    let _ = writeln!(
+        md,
+        "1. Verify multi-backend parity (Interpreter vs Native x86-64 JIT vs AOT C11, including final registers/flags)."
+    );
+    let _ = writeln!(
+        md,
+        "2. Inspect every ShimTrap and unsupported opcode (especially in demo_trap and demo_homebrew) and propose clean-room Rust fixes."
+    );
+    let _ = writeln!(
+        md,
+        "3. Check exercised MMIO/SWI/syscall logs, hot blocks, head/tail traces, and framebuffer ASCII/RGB grids for subtle bugs."
+    );
+    let _ = writeln!(md, "```");
+
+    let json = JsonValue::obj(vec![
+        ("schema_version", JsonValue::String("unirecomp.diagnostic.suite.v1".into())),
+        ("version", JsonValue::String(version.to_string())),
+        ("os", JsonValue::String(os.to_string())),
+        ("arch", JsonValue::String(arch.to_string())),
+        ("overall_status", JsonValue::String(overall.as_lower().to_string())),
+        ("jit_available", JsonValue::Bool(jit_ok)),
+        ("jit_status", JsonValue::String(jit_status.to_string())),
+        (
+            "compilers",
+            JsonValue::Array(compilers.iter().map(|c| c.to_json()).collect()),
+        ),
+        ("targets", JsonValue::Array(json_entries)),
+    ]);
+
+    (md, json)
+}
+
+fn evaluate_container_headers(target: &LoadedTarget) -> DiagnosticCheck {
+    if let Some(g) = &target.gba {
+        let status = if g.checksum_valid {
+            CheckStatus::Pass
+        } else {
+            CheckStatus::Warn
+        };
+        return DiagnosticCheck {
+            name: "container_headers".into(),
+            status,
+            detail: format!(
+                "GBA title='{}' code='{}' checksum_valid={} entry=0x{:08x}",
+                g.title, g.game_code, g.checksum_valid, g.entry_branch_target
+            ),
+        };
+    }
+    if let Some(p) = &target.pkg {
+        let has_sfo = p.sfo.is_some();
+        let has_elf = target.elf.is_some();
+        let status = if has_sfo && has_elf {
+            CheckStatus::Pass
+        } else {
+            CheckStatus::Warn
+        };
+        return DiagnosticCheck {
+            name: "container_headers".into(),
+            status,
+            detail: format!(
+                "PKG content_id='{}' entries={} sfo={} elf64={}",
+                p.content_id, p.entry_count, has_sfo, has_elf
+            ),
+        };
+    }
+    if let Some(e) = &target.elf {
+        let status = if !e.segments.is_empty() {
+            CheckStatus::Pass
+        } else {
+            CheckStatus::Warn
+        };
+        return DiagnosticCheck {
+            name: "container_headers".into(),
+            status,
+            detail: format!(
+                "ELF64 {} {} entry=0x{:x} segments={}",
+                e.machine_name(),
+                e.os_abi_name(),
+                e.entry_addr,
+                e.segments.len()
+            ),
+        };
+    }
+    if let Some(pe) = &target.pe {
+        return DiagnosticCheck {
+            name: "container_headers".into(),
+            status: CheckStatus::Warn,
+            detail: format!(
+                "PE/COFF {} pe32+={} entry_rva=0x{:x} sections={} (inspection only; no Win32 HLE yet)",
+                pe.machine_name(),
+                pe.is_pe32_plus,
+                pe.entry_rva,
+                pe.sections.len()
+            ),
+        };
+    }
+    DiagnosticCheck {
+        name: "container_headers".into(),
+        status: CheckStatus::Warn,
+        detail: format!("kind={} without recognized executable header", target.kind.as_str()),
+    }
+}
+
+fn collect_unsupported_ops(ir: Option<&IrProgram>) -> Vec<(u64, String, String)> {
+    let mut out = Vec::new();
+    let Some(prog) = ir else { return out };
+    for block in prog.blocks.values() {
+        for op in &block.ops {
+            if let IrOp::Unimplemented { addr, bytes, reason } = op {
+                let hex = bytes
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                out.push((*addr, hex, reason.clone()));
+            }
+        }
+    }
+    out
+}
+
+fn evaluate_static_ir(
+    ir: Option<&IrProgram>,
+    unsupported: &[(u64, String, String)],
+) -> DiagnosticCheck {
+    let Some(prog) = ir else {
+        return DiagnosticCheck {
+            name: "static_ir_lifting".into(),
+            status: CheckStatus::Skip,
+            detail: "static UniIR lifting unavailable for this target format".into(),
+        };
+    };
+    let total = prog.total_guest_insns();
+    let unimpl = unsupported.len();
+    let decoded = total.saturating_sub(unimpl);
+    let pct = if total > 0 {
+        (decoded * 100) / total
+    } else {
+        0
+    };
+    let status = if unimpl == 0 && total > 0 {
+        CheckStatus::Pass
+    } else if total > 0 {
+        CheckStatus::Warn
+    } else {
+        CheckStatus::Fail
+    };
+    DiagnosticCheck {
+        name: "static_ir_lifting".into(),
+        status,
+        detail: format!(
+            "{} blocks, {decoded}/{total} insns decoded ({pct}%), {unimpl} unimplemented",
+            prog.blocks.len()
+        ),
+    }
+}
+
+fn evaluate_interpreter(
+    report: Option<&RunReport>,
+    err: Option<&str>,
+) -> DiagnosticCheck {
+    if let Some(e) = err {
+        let status = if e.contains("not in MVP yet") || e.contains("cannot execute") {
+            CheckStatus::Skip
+        } else {
+            CheckStatus::Fail
+        };
+        return DiagnosticCheck {
+            name: "interpreter_runtime".into(),
+            status,
+            detail: e.to_string(),
+        };
+    }
+    let Some(r) = report else {
+        return DiagnosticCheck {
+            name: "interpreter_runtime".into(),
+            status: CheckStatus::Skip,
+            detail: "interpreter was not run".into(),
+        };
+    };
+    let status = if r.exit_code == Some(0) && r.traps.is_empty() && r.unimplemented_ops == 0 {
+        CheckStatus::Pass
+    } else {
+        CheckStatus::Warn
+    };
+    DiagnosticCheck {
+        name: "interpreter_runtime".into(),
+        status,
+        detail: format!(
+            "steps={} frames={} exit={:?} traps={} ({})",
+            r.steps_executed,
+            r.frames_rendered,
+            r.exit_code,
+            r.traps.len(),
+            r.halt_reason
+        ),
+    }
+}
+
+fn evaluate_jit_parity(
+    interp: Option<&RunReport>,
+    jit: Option<&RunReport>,
+    jit_err: Option<&str>,
+) -> (DiagnosticCheck, JsonValue, Vec<String>) {
+    if let Some(e) = jit_err {
+        return (
+            DiagnosticCheck {
+                name: "native_jit_parity".into(),
+                status: CheckStatus::Skip,
+                detail: e.to_string(),
+            },
+            JsonValue::obj(vec![("error", JsonValue::String(e.to_string()))]),
+            Vec::new(),
+        );
+    }
+    let (Some(i_rep), Some(j_rep)) = (interp, jit) else {
+        return (
+            DiagnosticCheck {
+                name: "native_jit_parity".into(),
+                status: CheckStatus::Skip,
+                detail: "JIT parity check not executed".into(),
+            },
+            JsonValue::Null,
+            Vec::new(),
+        );
+    };
+
+    let exit_ok = i_rep.exit_code == j_rep.exit_code;
+    let stdout_ok = i_rep.stdout == j_rep.stdout;
+    let i_sha = i_rep.framebuffer.as_ref().map(|f| f.sha256.as_str());
+    let j_sha = j_rep.framebuffer.as_ref().map(|f| f.sha256.as_str());
+    let fb_ok = i_sha == j_sha;
+
+    let i_traps: BTreeSet<(&str, u64)> = i_rep
+        .traps
+        .iter()
+        .map(|t| (t.kind.as_str(), t.address_or_id))
+        .collect();
+    let j_traps: BTreeSet<(&str, u64)> = j_rep
+        .traps
+        .iter()
+        .map(|t| (t.kind.as_str(), t.address_or_id))
+        .collect();
+    let traps_ok = i_traps == j_traps;
+
+    let mut reg_diffs = Vec::new();
+    for (name, iv) in &i_rep.final_regs {
+        match j_rep.final_regs.iter().find(|(n, _)| n == name) {
+            Some((_, jv)) if jv != iv => reg_diffs.push(format!("{name}: interp={iv} vs jit={jv}")),
+            None => reg_diffs.push(format!("{name}: missing in JIT")),
+            _ => {}
+        }
+    }
+    let regs_ok = reg_diffs.is_empty();
+
+    let passed = exit_ok && stdout_ok && fb_ok && traps_ok && regs_ok;
+    let status = if passed { CheckStatus::Pass } else { CheckStatus::Fail };
+    let detail = if passed {
+        format!(
+            "exit={} stdout={} fb_sha={} traps={} final_regs={} ({} regs)",
+            exit_ok,
+            stdout_ok,
+            fb_ok,
+            traps_ok,
+            regs_ok,
+            i_rep.final_regs.len()
+        )
+    } else {
+        format!(
+            "MISMATCH exit={exit_ok} stdout={stdout_ok} fb_sha={fb_ok} traps={traps_ok} regs={regs_ok} diffs={reg_diffs:?}"
+        )
+    };
+
+    let json = JsonValue::obj(vec![
+        ("passed", JsonValue::Bool(passed)),
+        ("exit_code_match", JsonValue::Bool(exit_ok)),
+        ("stdout_match", JsonValue::Bool(stdout_ok)),
+        ("fb_sha_match", JsonValue::Bool(fb_ok)),
+        ("traps_match", JsonValue::Bool(traps_ok)),
+        ("final_regs_match", JsonValue::Bool(regs_ok)),
+        (
+            "reg_diffs",
+            JsonValue::Array(reg_diffs.iter().cloned().map(JsonValue::String).collect()),
+        ),
+        ("jit_steps", JsonValue::Number(j_rep.steps_executed as f64)),
+    ]);
+
+    (
+        DiagnosticCheck {
+            name: "native_jit_parity".into(),
+            status,
+            detail,
+        },
+        json,
+        reg_diffs,
+    )
+}
+
+fn evaluate_aot_parity(
+    aot_res: Option<&RecompileResult>,
+    aot_diff: Option<&DifferentialResult>,
+    aot_err: Option<&str>,
+) -> DiagnosticCheck {
+    if let Some(e) = aot_err {
+        return DiagnosticCheck {
+            name: "aot_c11_parity".into(),
+            status: CheckStatus::Fail,
+            detail: e.to_string(),
+        };
+    }
+    if let (Some(res), Some(diff)) = (aot_res, aot_diff) {
+        let back = res.backend_used.as_deref().unwrap_or("aot");
+        return DiagnosticCheck {
+            name: "aot_c11_parity".into(),
+            status: if diff.passed { CheckStatus::Pass } else { CheckStatus::Fail },
+            detail: format!(
+                "{back}: interp={} ms vs target={} ms | exit={} stdout={} fb_sha={} traps={}",
+                diff.interp_ms,
+                diff.aot_ms,
+                diff.exit_code_match,
+                diff.stdout_match,
+                diff.fb_sha_match,
+                diff.traps_match
+            ),
+        };
+    }
+    DiagnosticCheck {
+        name: "aot_c11_parity".into(),
+        status: CheckStatus::Skip,
+        detail: "pass --with-aot to compile and verify AOT C11".into(),
+    }
+}
+
+fn evaluate_framebuffer(
+    fb: Option<&Framebuffer>,
+    interp: Option<&RunReport>,
+) -> DiagnosticCheck {
+    if let Some(img) = fb {
+        let nb = img.non_black_pixel_count();
+        let uc = img.unique_color_count();
+        let status = if nb > 0 { CheckStatus::Pass } else { CheckStatus::Warn };
+        return DiagnosticCheck {
+            name: "framebuffer_render".into(),
+            status,
+            detail: format!("{}x{} non_black={nb} unique_colors={uc}", img.width, img.height),
+        };
+    }
+    if let Some(r) = interp {
+        if let Some(s) = &r.framebuffer {
+            let status = if s.non_black_pixels > 0 {
+                CheckStatus::Pass
+            } else {
+                CheckStatus::Warn
+            };
+            return DiagnosticCheck {
+                name: "framebuffer_render".into(),
+                status,
+                detail: format!(
+                    "{}x{} non_black={} unique_colors={}",
+                    s.width, s.height, s.non_black_pixels, s.unique_colors
+                ),
+            };
+        }
+    }
+    DiagnosticCheck {
+        name: "framebuffer_render".into(),
+        status: CheckStatus::Skip,
+        detail: "target did not present a framebuffer".into(),
+    }
+}
+
+fn compute_overall_status(checks: &[DiagnosticCheck]) -> CheckStatus {
+    let mut overall = CheckStatus::Pass;
+    for c in checks {
+        overall = merge_status(overall, c.status);
+    }
+    overall
+}
+
+fn merge_status(a: CheckStatus, b: CheckStatus) -> CheckStatus {
+    match (a, b) {
+        (CheckStatus::Fail, _) | (_, CheckStatus::Fail) => CheckStatus::Fail,
+        (CheckStatus::Warn, _) | (_, CheckStatus::Warn) => CheckStatus::Warn,
+        _ => CheckStatus::Pass,
+    }
+}
+
+fn format_report_markdown(
+    overall: CheckStatus,
+    checks: &[DiagnosticCheck],
+    input: &DiagnosticInput<'_>,
+    unsupported: &[(u64, String, String)],
+    reg_diffs: &[String],
+    grid: &[ur_core::image::RegionStat],
+    ascii: &str,
+) -> String {
+    let target = input.target;
+    let mut md = String::new();
+    let _ = writeln!(md, "# UniRecomp Diagnostic Report — `{}` (`{}`)\n", target.source_path, overall.as_str());
+
+    // 1. Scorecard
+    let _ = writeln!(md, "## 1. Diagnostic Scorecard\n");
+    let _ = writeln!(md, "| Status | Check | Details |");
+    let _ = writeln!(md, "| --- | --- | --- |");
+    for c in checks {
+        let _ = writeln!(md, "| `{}` | `{}` | {} |", c.status.as_str(), c.name, c.detail);
+    }
+
+    // 2. Target Anatomy
+    let _ = writeln!(md, "\n## 2. Target & Container Anatomy");
     let _ = writeln!(md, "- **Source:** `{}`", target.source_path);
-    let _ = writeln!(md, "- **Detected kind:** `{}`", target.kind.as_str());
-    let _ = writeln!(md, "- **ABI hint:** `{}`", target.abi_hint.as_deref().unwrap_or("none"));
+    let _ = writeln!(md, "- **Kind:** `{}` | **ABI hint:** `{}`", target.kind.as_str(), target.abi_hint.as_deref().unwrap_or("none"));
     let _ = writeln!(md, "- **Primary SHA-256:** `{}`", target.primary_sha256);
     if let Some(ep) = &target.entrypoint_vfs_path {
         let _ = writeln!(md, "- **Entrypoint in VFS:** `{ep}`");
@@ -53,8 +782,8 @@ pub fn build_review_bundle(
     if let Some(gba) = &target.gba {
         let _ = writeln!(
             md,
-            "- **GBA Header:** title=`{}` code=`{}` maker=`{}` checksum_valid=`{}` entry=`0x{:08x}`",
-            gba.title, gba.game_code, gba.maker_code, gba.checksum_valid, gba.entry_branch_target
+            "- **GBA Header:** title=`{}` code=`{}` maker=`{}` fixed=`0x{:02x}` checksum_valid=`{}` entry=`0x{:08x}` size=`{} B`",
+            gba.title, gba.game_code, gba.maker_code, gba.fixed_byte, gba.checksum_valid, gba.entry_branch_target, gba.rom_size
         );
     }
     if let Some(pkg) = &target.pkg {
@@ -67,65 +796,213 @@ pub fn build_review_bundle(
             let _ = writeln!(md, "- **param.sfo:**");
             for (k, v) in &sfo.entries {
                 match v {
-                    ur_core::formats::sfo::SfoValue::String(s) => {
-                        let _ = writeln!(md, "  - `{k}` = `{s}`");
-                    }
-                    ur_core::formats::sfo::SfoValue::U32(n) => {
-                        let _ = writeln!(md, "  - `{k}` = `{n}`");
-                    }
+                    ur_core::formats::sfo::SfoValue::String(s) => { let _ = writeln!(md, "  - `{k}` = `{s}`"); }
+                    ur_core::formats::sfo::SfoValue::U32(n) => { let _ = writeln!(md, "  - `{k}` = `{n}`"); }
                 }
             }
         }
     }
-
-    let _ = writeln!(md, "\n## 2. Execution Result");
-    let _ = writeln!(md, "- **Arch / ABI:** `{}` / `{}`", report.arch, report.abi);
-    let _ = writeln!(md, "- **Steps executed:** `{}`", report.steps_executed);
-    let _ = writeln!(md, "- **Blocks lifted:** `{}`", report.blocks_lifted);
-    let _ = writeln!(md, "- **Frames rendered:** `{}`", report.frames_rendered);
-    let _ = writeln!(md, "- **Exit code:** `{:?}` ({})", report.exit_code, report.halt_reason);
-    if !report.stdout.is_empty() {
-        let _ = writeln!(md, "- **Captured stdout:**\n```\n{}```", report.stdout);
-    }
-    if let Some(fb) = &report.framebuffer {
+    if let Some(elf) = &target.elf {
         let _ = writeln!(
             md,
-            "- **Framebuffer:** `{}x{}` non_black=`{}` unique_colors=`{}` sha256=`{}`",
-            fb.width, fb.height, fb.non_black_pixels, fb.unique_colors, fb.sha256
+            "- **ELF64:** machine=`{}` os_abi=`{}` entry=`0x{:x}` segments=`{}` sections=`{:?}`",
+            elf.machine_name(), elf.os_abi_name(), elf.entry_addr, elf.segments.len(), elf.section_names
         );
     }
+    if let Some(pe) = &target.pe {
+        let _ = writeln!(
+            md,
+            "- **PE/COFF:** machine=`{}` pe32+=`{}` entry_rva=`0x{:x}` image_base=`0x{:x}` sections=`{:?}`",
+            pe.machine_name(), pe.is_pe32_plus, pe.entry_rva, pe.image_base, pe.sections
+        );
+    }
+    let _ = writeln!(md, "- **VFS ({} files):**", target.vfs.len());
+    for (p, sz) in target.vfs.list() {
+        let _ = writeln!(md, "  - `{p}` ({sz} bytes)");
+    }
 
-    let _ = writeln!(md, "\n## 3. Shim Traps ({})", report.traps.len());
-    if report.traps.is_empty() {
-        let _ = writeln!(md, "No unimplemented MMIO, syscall, or opcode traps were triggered.");
+    // 3. Static UniIR Coverage
+    let _ = writeln!(md, "\n## 3. Static UniIR Lifting Coverage");
+    if let Some(ir) = input.ir {
+        let total = ir.total_guest_insns();
+        let unimpl = unsupported.len();
+        let _ = writeln!(
+            md,
+            "- **Arch:** `{}` | **Blocks:** `{}` | **Guest Insns:** `{total}` | **UniIR Ops:** `{}` | **Unimplemented:** `{unimpl}`",
+            ir.arch.as_str(),
+            ir.blocks.len(),
+            ir.total_ir_ops()
+        );
+        if !unsupported.is_empty() {
+            let _ = writeln!(md, "\n| Addr | Bytes | Reason |");
+            let _ = writeln!(md, "| --- | --- | --- |");
+            for (addr, hex, reason) in unsupported.iter().take(20) {
+                let _ = writeln!(md, "| `0x{addr:x}` | `{hex}` | {reason} |");
+            }
+        }
     } else {
-        for (i, trap) in report.traps.iter().enumerate() {
+        let _ = writeln!(md, "Static UniIR lifting was skipped or unavailable for this target.");
+    }
+
+    // 4. Multi-Backend Parity Matrix
+    let _ = writeln!(md, "\n## 4. Multi-Backend Parity Matrix");
+    if let Some(r) = input.interp_report {
+        let _ = writeln!(md, "\n| Backend | Steps | Exit | FB SHA-256 | Traps |");
+        let _ = writeln!(md, "| --- | ---: | --- | --- | ---: |");
+        let _ = writeln!(
+            md,
+            "| Interpreter | {} | `{:?}` | `{}` | {} |",
+            r.steps_executed,
+            r.exit_code,
+            r.framebuffer.as_ref().map(|f| f.sha256.as_str()).unwrap_or("—"),
+            r.traps.len()
+        );
+        if let Some(j) = input.jit_report {
             let _ = writeln!(
                 md,
-                "### Trap #{}: `{}` @ `0x{:x}` -> `0x{:x}` ({})\n- Access: `{}` | Hint: {}\n- Suggested Rust shim:\n```rust\n{}\n```",
-                i + 1,
-                trap.kind.as_str(),
-                trap.guest_pc,
-                trap.address_or_id,
-                trap.address_or_id,
-                trap.access,
-                trap.symbol_hint,
-                trap.suggested_rust_stub
+                "| Native x86-64 JIT | {} | `{:?}` | `{}` | {} |",
+                j.steps_executed,
+                j.exit_code,
+                j.framebuffer.as_ref().map(|f| f.sha256.as_str()).unwrap_or("—"),
+                j.traps.len()
             );
+        }
+        if let (Some(res), Some(diff)) = (input.aot_result, input.aot_diff) {
+            let _ = writeln!(
+                md,
+                "| {} | — | match=`{}` | `{}` | match=`{}` |",
+                res.backend_used.as_deref().unwrap_or("AOT C11"),
+                diff.exit_code_match,
+                diff.aot_fb_sha.as_deref().unwrap_or("—"),
+                diff.traps_match
+            );
+        }
+        if !reg_diffs.is_empty() {
+            let _ = writeln!(md, "\n**Register parity diffs (Interpreter vs JIT):**");
+            for d in reg_diffs {
+                let _ = writeln!(md, "- `{d}`");
+            }
+        }
+        if !r.stdout.is_empty() {
+            let _ = writeln!(md, "\n**Captured stdout:**\n```text\n{}```", r.stdout);
+        }
+    } else if let Some(err) = input.interp_error {
+        let _ = writeln!(md, "Execution skipped/failed: `{err}`");
+    }
+
+    // 5. Exercised Platform Shims
+    if let Some(r) = input.interp_report {
+        let _ = writeln!(md, "\n## 5. Exercised Platform Shims ({})", r.events.len());
+        if r.events.is_empty() {
+            let _ = writeln!(md, "No implemented MMIO, SWI, or syscall events recorded.");
+        } else {
+            let _ = writeln!(md, "\n| Kind | ID / Addr | Name | Calls | Last Value |");
+            let _ = writeln!(md, "| --- | --- | --- | ---: | --- |");
+            for ev in &r.events {
+                let lv = ev
+                    .last_value
+                    .map(|v| format!("`0x{v:x}`"))
+                    .unwrap_or_else(|| "—".into());
+                let _ = writeln!(
+                    md,
+                    "| `{}` | `0x{:x}` | {} | {} | {} |",
+                    ev.kind, ev.address_or_id, ev.name, ev.count, lv
+                );
+            }
+        }
+
+        // 6. Shim Traps
+        let _ = writeln!(md, "\n## 6. Shim Traps ({})", r.traps.len());
+        if r.traps.is_empty() {
+            let _ = writeln!(md, "No unimplemented MMIO, syscall, or opcode traps were triggered.");
+        } else {
+            for (i, trap) in r.traps.iter().enumerate() {
+                let _ = writeln!(
+                    md,
+                    "### Trap #{}: `{}` @ `0x{:x}` -> `0x{:x}` ({})\n- Access: `{}` | Hint: {}\n- Suggested Rust shim:\n```rust\n{}\n```",
+                    i + 1,
+                    trap.kind.as_str(),
+                    trap.guest_pc,
+                    trap.address_or_id,
+                    trap.address_or_id,
+                    trap.access,
+                    trap.symbol_hint,
+                    trap.suggested_rust_stub
+                );
+            }
+        }
+
+        // 7. Hot Blocks & Final Register Snapshot
+        let _ = writeln!(md, "\n## 7. Hot Basic Blocks & Final CPU State");
+        if !r.hot_blocks.is_empty() {
+            let _ = writeln!(md, "\n**Top {} Hottest Blocks:**", r.hot_blocks.len());
+            for (pc, hits) in &r.hot_blocks {
+                let _ = writeln!(md, "- `0x{pc:08x}`: `{hits}` entries");
+            }
+        }
+        if !r.final_regs.is_empty() {
+            let _ = writeln!(md, "\n**Final Registers / Flags (Interpreter):**");
+            let _ = writeln!(md, "```text");
+            for (k, v) in &r.final_regs {
+                let _ = writeln!(md, "{k:<6} = {v}");
+            }
+            let _ = writeln!(md, "```");
+        }
+
+        // 8. Head & Tail Execution Trace
+        let _ = writeln!(md, "\n## 8. Execution Trace (Head & Tail)");
+        let _ = writeln!(md, "\n**Head (first {}):**\n```text", r.trace.len().min(20));
+        for e in r.trace.iter().take(20) {
+            let _ = writeln!(md, "{:>6}  0x{:08x}  {}", e.step, e.pc, e.disasm);
+        }
+        let _ = writeln!(md, "```");
+        if !r.tail_trace.is_empty() {
+            let start = r.tail_trace.len().saturating_sub(20);
+            let slice = &r.tail_trace[start..];
+            let _ = writeln!(md, "\n**Tail (last {} before halt/trap):**\n```text", slice.len());
+            for e in slice {
+                let _ = writeln!(md, "{:>6}  0x{:08x}  {}", e.step, e.pc, e.disasm);
+            }
+            let _ = writeln!(md, "```");
         }
     }
 
-    let _ = writeln!(md, "\n## 4. Execution Trace Excerpt ({} entries)", report.trace.len());
-    let _ = writeln!(md, "```text");
-    for entry in report.trace.iter().take(25) {
-        let _ = writeln!(md, "{:>4}  0x{:08x}  {}", entry.step, entry.pc, entry.disasm);
+    // 9. Framebuffer Spatial Diagnostics
+    let _ = writeln!(md, "\n## 9. Framebuffer Spatial Diagnostics");
+    if let Some(fb) = input.framebuffer {
+        let _ = writeln!(
+            md,
+            "- **Dimensions:** `{}x{}` | **Non-black:** `{}` | **Unique colors:** `{}` | **SHA-256:** `{}`",
+            fb.width,
+            fb.height,
+            fb.non_black_pixel_count(),
+            fb.unique_color_count(),
+            fb.sha256_hex()
+        );
+        if !ascii.is_empty() {
+            let _ = writeln!(md, "\n**ASCII Luminance Preview (24x8):**\n```text\n{ascii}\n```");
+        }
+        if !grid.is_empty() {
+            let _ = writeln!(md, "\n**4x4 RGB Region Grid:**\n| Cell (row,col) | Avg RGB | Fill % |");
+            let _ = writeln!(md, "| --- | --- | ---: |");
+            for cell in grid {
+                let _ = writeln!(
+                    md,
+                    "| `({},{})` | `({:>3},{:>3},{:>3})` | {}% |",
+                    cell.row, cell.col, cell.avg_r, cell.avg_g, cell.avg_b, cell.fill_pct
+                );
+            }
+        }
+    } else {
+        let _ = writeln!(md, "No framebuffer was presented by this target.");
     }
-    let _ = writeln!(md, "```");
 
-    let _ = writeln!(md, "\n## 5. Review Tasks");
-    let _ = writeln!(md, "1. Confirm whether target format detection, ABI selection, and lifting coverage look sound.");
-    let _ = writeln!(md, "2. For each trap above, propose an accurate, clean-room Rust shim implementation for `ur-runtime` (or decoder rule for `ur-lifter`).");
-    let _ = writeln!(md, "3. Flag any suspicious register/flag transitions, missing edge cases, or differential-testing assertions to add.");
+    // 10. Local AI Session Tasks
+    let _ = writeln!(md, "\n## 10. Diagnostic Review Tasks (Local AI Session)");
+    let _ = writeln!(md, "1. Verify that container detection, ABI selection, and static UniIR lifting match the guest target (inspect sibling `lifted_ir.txt` if present).");
+    let _ = writeln!(md, "2. Check multi-backend parity (Interpreter vs Native x86-64 JIT vs AOT C11) and flag any register/flag/SHA-256 drift.");
+    let _ = writeln!(md, "3. For each trap or unsupported opcode above, write a clean-room Rust fix for `ur-runtime` or `ur-lifter`.");
+    let _ = writeln!(md, "4. Review the exercised shims, hot blocks, tail trace, and ASCII/4x4 RGB framebuffer summary for subtle edge cases.");
 
-    ReviewBundle { json, prompt_md: md }
+    md
 }

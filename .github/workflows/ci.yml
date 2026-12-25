@@ -54,6 +54,7 @@ jobs:
             "./dist/${{ matrix.bin }}" recompile dist/fixtures/demo_mode3.gba --out-dir "${RUNNER_TEMP}/msvc_mode3" --backend c11 --cc msvc --build --verify
             "./dist/${{ matrix.bin }}" recompile dist/fixtures/demo_homebrew.pkg --out-dir "${RUNNER_TEMP}/msvc_pkg" --backend c11 --cc msvc --build --verify
           fi
+          "./dist/${{ matrix.bin }}" diagnose --all --out-dir dist/build_diag --with-aot
           cat dist/selftest_report.json
 
       - name: Upload PC binary artifact

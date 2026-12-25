@@ -1090,6 +1090,13 @@ mod imp {
         }
     }
 
+    fn top_hot_blocks(hits: &BTreeMap<u64, u64>, limit: usize) -> Vec<(u64, u64)> {
+        let mut v: Vec<(u64, u64)> = hits.iter().map(|(&pc, &c)| (pc, c)).collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        v.truncate(limit);
+        v
+    }
+
     fn run_gba_jit(
         target: &LoadedTarget,
         rom: Vec<u8>,
@@ -1099,6 +1106,7 @@ mod imp {
         let mut cpu = JitCpu::new(Arch::Arm7Tdmi, ROM_BASE, cfg.max_steps);
         cpu.gpr[13] = 0x0300_7F00;
         let mut cache: BTreeMap<(u64, bool), CompiledBlock> = BTreeMap::new();
+        let mut block_hits: BTreeMap<u64, u64> = BTreeMap::new();
         let mut trace = Vec::new();
         let mut unimpl_ops = 0usize;
 
@@ -1119,6 +1127,7 @@ mod imp {
                 let compiled = compile_block(Arch::Arm7Tdmi, &block)?;
                 cache.insert(key, compiled);
             }
+            *block_hits.entry(cpu.pc).or_insert(0) += 1;
             let trap_before = gba.traps.len();
             let blk = cache.get(&key).expect("compiled block present");
             let executed = (blk.func)(&mut cpu, (&mut gba as *mut GbaPlatform) as *mut c_void, &CALLBACKS);
@@ -1159,6 +1168,9 @@ mod imp {
                 final_regs: st.snapshot_regs(),
                 framebuffer: fb_sum,
                 trace,
+                tail_trace: Vec::new(),
+                hot_blocks: top_hot_blocks(&block_hits, 8),
+                events: gba.events.into_values().collect(),
                 traps: gba.traps,
             },
             Some(fb),
@@ -1176,6 +1188,7 @@ mod imp {
         let mut cpu = JitCpu::new(Arch::X86_64, elf.entry_addr, cfg.max_steps);
         cpu.gpr[4] = INITIAL_RSP;
         let mut cache: BTreeMap<(u64, bool), CompiledBlock> = BTreeMap::new();
+        let mut block_hits: BTreeMap<u64, u64> = BTreeMap::new();
         let mut trace = Vec::new();
         let mut unimpl_ops = 0usize;
 
@@ -1196,6 +1209,7 @@ mod imp {
                 let compiled = compile_block(Arch::X86_64, &block)?;
                 cache.insert(key, compiled);
             }
+            *block_hits.entry(cpu.pc).or_insert(0) += 1;
             let trap_before = plat.traps.len();
             let blk = cache.get(&key).expect("compiled block present");
             let _ = (blk.func)(&mut cpu, (&mut plat as *mut PosixOrbisPlatform) as *mut c_void, &CALLBACKS);
@@ -1235,6 +1249,9 @@ mod imp {
                 final_regs: st.snapshot_regs(),
                 framebuffer: fb_sum,
                 trace,
+                tail_trace: Vec::new(),
+                hot_blocks: top_hot_blocks(&block_hits, 8),
+                events: plat.events.into_values().collect(),
                 traps: plat.traps,
             },
             plat.framebuffer,

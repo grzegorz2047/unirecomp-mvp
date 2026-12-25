@@ -3,8 +3,8 @@
 use crate::cpu::{sign_extend, CpuState};
 use crate::platform::gba::{GbaPlatform, ROM_BASE};
 use crate::platform::posix_orbis::{AbiMode, PosixOrbisPlatform, INITIAL_RSP};
-use crate::trap::{ShimTrap, TrapKind};
-use std::collections::BTreeMap;
+use crate::trap::{PlatformEvent, ShimTrap, TrapKind};
+use std::collections::{BTreeMap, VecDeque};
 use ur_core::formats::detect::{LoadedTarget, TargetKind};
 use ur_core::image::Framebuffer;
 use ur_core::json::JsonValue;
@@ -64,6 +64,9 @@ pub struct RunReport {
     pub final_regs: Vec<(String, String)>,
     pub framebuffer: Option<FramebufferSummary>,
     pub trace: Vec<TraceEntry>,
+    pub tail_trace: Vec<TraceEntry>,
+    pub hot_blocks: Vec<(u64, u64)>,
+    pub events: Vec<PlatformEvent>,
     pub traps: Vec<ShimTrap>,
 }
 
@@ -85,18 +88,32 @@ impl RunReport {
                 .map(|(k, v)| (k.clone(), JsonValue::String(v.clone())))
                 .collect(),
         );
-        let trace_json = JsonValue::Array(
-            self.trace
+        let map_trace = |entries: &[TraceEntry]| {
+            JsonValue::Array(
+                entries
+                    .iter()
+                    .map(|t| {
+                        JsonValue::obj(vec![
+                            ("step", JsonValue::Number(t.step as f64)),
+                            ("pc", JsonValue::String(format!("0x{:x}", t.pc))),
+                            ("disasm", JsonValue::String(t.disasm.clone())),
+                        ])
+                    })
+                    .collect(),
+            )
+        };
+        let hot_json = JsonValue::Array(
+            self.hot_blocks
                 .iter()
-                .map(|t| {
+                .map(|(pc, hits)| {
                     JsonValue::obj(vec![
-                        ("step", JsonValue::Number(t.step as f64)),
-                        ("pc", JsonValue::String(format!("0x{:x}", t.pc))),
-                        ("disasm", JsonValue::String(t.disasm.clone())),
+                        ("pc", JsonValue::String(format!("0x{pc:x}"))),
+                        ("hits", JsonValue::Number(*hits as f64)),
                     ])
                 })
                 .collect(),
         );
+        let events_json = JsonValue::Array(self.events.iter().map(|e| e.to_json()).collect());
         let traps_json = JsonValue::Array(self.traps.iter().map(|t| t.to_json()).collect());
 
         JsonValue::obj(vec![
@@ -118,7 +135,10 @@ impl RunReport {
             ("stdout", JsonValue::String(self.stdout.clone())),
             ("final_regs", regs_json),
             ("framebuffer", fb_json),
-            ("trace", trace_json),
+            ("trace", map_trace(&self.trace)),
+            ("tail_trace", map_trace(&self.tail_trace)),
+            ("hot_blocks", hot_json),
+            ("events", events_json),
             ("traps", traps_json),
         ])
     }
@@ -216,13 +236,23 @@ impl<'a> Bus<'a> {
     }
 }
 
+fn top_hot_blocks(hits: &BTreeMap<u64, u64>, limit: usize) -> Vec<(u64, u64)> {
+    let mut v: Vec<(u64, u64)> = hits.iter().map(|(&pc, &c)| (pc, c)).collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    v.truncate(limit);
+    v
+}
+
 fn run_gba(target: &LoadedTarget, rom: Vec<u8>, cfg: &RunConfig) -> (RunReport, Option<Framebuffer>) {
     let mut gba = GbaPlatform::new(rom);
     let mut cpu = CpuState::new(Arch::Arm7Tdmi, ROM_BASE);
     cpu.gpr[13] = 0x0300_7F00; // Standard GBA user stack in IWRAM
 
     let mut cache: BTreeMap<(u64, bool), IrBlock> = BTreeMap::new();
+    let mut block_hits: BTreeMap<u64, u64> = BTreeMap::new();
     let mut trace = Vec::new();
+    let tail_cap = cfg.trace_limit.max(25);
+    let mut tail_trace: VecDeque<TraceEntry> = VecDeque::with_capacity(tail_cap);
     let mut steps = 0u64;
     let mut unimpl_ops = 0usize;
 
@@ -235,6 +265,7 @@ fn run_gba(target: &LoadedTarget, rom: Vec<u8>, cfg: &RunConfig) -> (RunReport, 
             };
             cache.insert(key, block);
         }
+        *block_hits.entry(cpu.pc).or_insert(0) += 1;
         let block = cache.get(&key).expect("block inserted").clone();
         let trap_before = gba.traps.len();
         execute_block(
@@ -245,6 +276,8 @@ fn run_gba(target: &LoadedTarget, rom: Vec<u8>, cfg: &RunConfig) -> (RunReport, 
             &mut steps,
             &mut unimpl_ops,
             &mut trace,
+            &mut tail_trace,
+            tail_cap,
         );
         gba.tick(block.guest_insns.len() as u64);
         if cfg.strict && gba.traps.len() > trap_before {
@@ -281,6 +314,9 @@ fn run_gba(target: &LoadedTarget, rom: Vec<u8>, cfg: &RunConfig) -> (RunReport, 
         final_regs: cpu.snapshot_regs(),
         framebuffer: fb_sum,
         trace,
+        tail_trace: tail_trace.into_iter().collect(),
+        hot_blocks: top_hot_blocks(&block_hits, 8),
+        events: gba.events.into_values().collect(),
         traps: gba.traps,
     };
     (report, Some(fb))
@@ -298,7 +334,10 @@ fn run_elf(
     cpu.gpr[4] = INITIAL_RSP; // RSP
 
     let mut cache: BTreeMap<(u64, bool), IrBlock> = BTreeMap::new();
+    let mut block_hits: BTreeMap<u64, u64> = BTreeMap::new();
     let mut trace = Vec::new();
+    let tail_cap = cfg.trace_limit.max(25);
+    let mut tail_trace: VecDeque<TraceEntry> = VecDeque::with_capacity(tail_cap);
     let mut steps = 0u64;
     let mut unimpl_ops = 0usize;
 
@@ -311,6 +350,7 @@ fn run_elf(
             };
             cache.insert(key, block);
         }
+        *block_hits.entry(cpu.pc).or_insert(0) += 1;
         let block = cache.get(&key).expect("block inserted").clone();
         let trap_before = plat.traps.len();
         execute_block(
@@ -321,6 +361,8 @@ fn run_elf(
             &mut steps,
             &mut unimpl_ops,
             &mut trace,
+            &mut tail_trace,
+            tail_cap,
         );
         if cfg.strict && plat.traps.len() > trap_before {
             cpu.halted = true;
@@ -356,11 +398,15 @@ fn run_elf(
         final_regs: cpu.snapshot_regs(),
         framebuffer: fb_sum,
         trace,
+        tail_trace: tail_trace.into_iter().collect(),
+        hot_blocks: top_hot_blocks(&block_hits, 8),
+        events: plat.events.into_values().collect(),
         traps: plat.traps,
     };
     (report, plat.framebuffer)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_block(
     block: &IrBlock,
     cpu: &mut CpuState,
@@ -369,6 +415,8 @@ fn execute_block(
     steps: &mut u64,
     unimpl_ops: &mut usize,
     trace: &mut Vec<TraceEntry>,
+    tail_trace: &mut VecDeque<TraceEntry>,
+    tail_cap: usize,
 ) {
     let mut jumped = false;
 
@@ -380,6 +428,16 @@ fn execute_block(
         cpu.pc = gi.addr;
         if trace.len() < cfg.trace_limit {
             trace.push(TraceEntry {
+                step: *steps,
+                pc: gi.addr,
+                disasm: gi.disasm.clone(),
+            });
+        }
+        if tail_cap > 0 {
+            if tail_trace.len() == tail_cap {
+                tail_trace.pop_front();
+            }
+            tail_trace.push_back(TraceEntry {
                 step: *steps,
                 pc: gi.addr,
                 disasm: gi.disasm.clone(),

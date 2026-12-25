@@ -122,6 +122,83 @@ impl Framebuffer {
         out.extend_from_slice(&self.rgb);
         fs::write(path, out)
     }
+    pub fn grid_summary(&self, cols: usize, rows: usize) -> Vec<RegionStat> {
+        if self.width == 0 || self.height == 0 || cols == 0 || rows == 0 {
+            return Vec::new();
+        }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let mut stats = Vec::with_capacity(cols * rows);
+        for r in 0..rows {
+            let y0 = (r * h) / rows;
+            let y1 = (((r + 1) * h) / rows).max(y0 + 1).min(h);
+            for c in 0..cols {
+                let x0 = (c * w) / cols;
+                let x1 = (((c + 1) * w) / cols).max(x0 + 1).min(w);
+                let mut sr = 0u64;
+                let mut sg = 0u64;
+                let mut sb = 0u64;
+                let mut non_black = 0u64;
+                let mut count = 0u64;
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let i = (y * w + x) * 3;
+                        let pr = self.rgb[i] as u64;
+                        let pg = self.rgb[i + 1] as u64;
+                        let pb = self.rgb[i + 2] as u64;
+                        sr += pr;
+                        sg += pg;
+                        sb += pb;
+                        if pr != 0 || pg != 0 || pb != 0 {
+                            non_black += 1;
+                        }
+                        count += 1;
+                    }
+                }
+                let denom = count.max(1);
+                stats.push(RegionStat {
+                    row: r,
+                    col: c,
+                    avg_r: (sr / denom) as u8,
+                    avg_g: (sg / denom) as u8,
+                    avg_b: (sb / denom) as u8,
+                    fill_pct: ((non_black * 100) / denom) as u8,
+                });
+            }
+        }
+        stats
+    }
+
+    pub fn ascii_preview(&self, cols: usize, rows: usize) -> String {
+        const RAMP: &[u8] = b" .:-=+*#%@";
+        if self.width == 0 || self.height == 0 || cols == 0 || rows == 0 {
+            return String::new();
+        }
+        let regions = self.grid_summary(cols, rows);
+        let mut out = String::with_capacity((cols + 1) * rows);
+        for r in 0..rows {
+            if r > 0 {
+                out.push('\n');
+            }
+            for c in 0..cols {
+                let st = &regions[r * cols + c];
+                let lum = ((st.avg_r as u32) * 30 + (st.avg_g as u32) * 59 + (st.avg_b as u32) * 11) / 100;
+                let idx = ((lum * (RAMP.len() as u32 - 1)) / 255) as usize;
+                out.push(RAMP[idx.min(RAMP.len() - 1)] as char);
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegionStat {
+    pub row: usize,
+    pub col: usize,
+    pub avg_r: u8,
+    pub avg_g: u8,
+    pub avg_b: u8,
+    pub fill_pct: u8,
 }
 
 #[cfg(test)]
@@ -139,5 +216,23 @@ mod tests {
         assert_eq!(&bmp[0..2], b"BM");
         // row_bytes=9 -> padded stride=12 -> 2 rows = 24 -> total = 78
         assert_eq!(bmp.len(), 78);
+    }
+
+    #[test]
+    fn grid_summary_and_ascii_preview_half_lit() {
+        let mut fb = Framebuffer::new(8, 4);
+        for y in 0..2 {
+            for x in 0..8 {
+                fb.set_pixel(x, y, 255, 255, 255);
+            }
+        }
+        let grid = fb.grid_summary(2, 2);
+        assert_eq!(grid.len(), 4);
+        assert_eq!(grid[0].fill_pct, 100);
+        assert_eq!(grid[0].avg_r, 255);
+        assert_eq!(grid[2].fill_pct, 0);
+        assert_eq!(grid[2].avg_r, 0);
+        let ascii = fb.ascii_preview(4, 2);
+        assert_eq!(ascii, "@@@@\n    ");
     }
 }

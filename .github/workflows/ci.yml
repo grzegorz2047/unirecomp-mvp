@@ -34,18 +34,22 @@ jobs:
       - name: Build release binary
         run: cargo build --release --bin unirecomp
 
-      - name: Package binary, run selftest & AOT C11 verification
+      - name: Package binary, run doctor, selftest, JIT & C11 verification
         shell: bash
         run: |
-          mkdir -p dist/selftest_out dist/fixtures dist/aot_samples
+          mkdir -p dist/selftest_out dist/fixtures dist/aot_samples dist/jit_samples
           cp "target/release/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
           cp README.md ARCHITECTURE.md dist/
+          "./dist/${{ matrix.bin }}" doctor
           "./dist/${{ matrix.bin }}" selftest --out-dir dist/selftest_out --json > dist/selftest_report.json
           "./dist/${{ matrix.bin }}" extract-fixtures dist/fixtures
-          "./dist/${{ matrix.bin }}" recompile dist/fixtures/demo_mode3.gba --out-dir dist/aot_samples/demo_mode3 --build --verify
-          "./dist/${{ matrix.bin }}" recompile dist/fixtures/demo_homebrew.pkg --out-dir dist/aot_samples/demo_homebrew --build --verify
-          "./dist/${{ matrix.bin }}" recompile dist/fixtures/demo_trap.gba --out-dir dist/aot_samples/demo_trap --build --verify
-          "./dist/${{ matrix.bin }}" recompile dist/fixtures/demo_folder --out-dir dist/aot_samples/demo_folder --build --verify
+          "./dist/${{ matrix.bin }}" run dist/fixtures/demo_mode3.gba --jit
+          "./dist/${{ matrix.bin }}" recompile dist/fixtures/demo_mode3.gba --out-dir dist/aot_samples/demo_mode3 --backend c11 --build --verify
+          "./dist/${{ matrix.bin }}" recompile dist/fixtures/demo_homebrew.pkg --out-dir dist/aot_samples/demo_homebrew --backend c11 --build --verify
+          "./dist/${{ matrix.bin }}" recompile dist/fixtures/demo_trap.gba --out-dir dist/aot_samples/demo_trap --backend c11 --build --verify
+          "./dist/${{ matrix.bin }}" recompile dist/fixtures/demo_folder --out-dir dist/aot_samples/demo_folder --backend c11 --build --verify
+          "./dist/${{ matrix.bin }}" recompile dist/fixtures/demo_mode3.gba --out-dir dist/jit_samples/demo_mode3 --backend jit --build --verify
+          "./dist/${{ matrix.bin }}" recompile dist/fixtures/demo_homebrew.pkg --out-dir dist/jit_samples/demo_homebrew --backend jit --build --verify
           cat dist/selftest_report.json
 
       - name: Upload PC binary artifact

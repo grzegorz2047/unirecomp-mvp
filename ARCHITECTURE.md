@@ -1,4 +1,4 @@
-# UniRecomp Architecture (v0.2.0)
+# UniRecomp Architecture (v0.2.1)
 
 UniRecomp uses a **neuro-symbolic** design rather than attempting to emulate CPU cycles inside neural network weights:
 
@@ -14,39 +14,28 @@ Input (.gba / unencrypted .pkg / .elf / .exe / folder)
 [2. ur-lifter] Guest Machine Code → Shared UniIR (ur-ir)
         │  - ARM7TDMI (ARMv4T + core Thumb, PC=addr+8/4)
         │  - x86-64 (REX, ModR/M, SIB, RIP-relative, 32-bit zero-extend)
-        ├──────────────────────────────┐
-        ▼                              ▼
-[3a. ur-runtime] UniIR Interpreter   [3b. ur-codegen] AOT C11 Recompiler
-  - Canonical flags & block cache      - Leader-based CFG block splitting
-  - GBA bus / DMA3 / Mode 3-4 / SWI    - Portable ISO C11 (no GNU extensions)
-  - POSIX/Orbis sparse 64-bit HLE      - Embedded ur_aot_rt.h runtime + SHA-256
-  - Structured ShimTrap telemetry      - Compiles via clang / gcc / cc / cl
-        └──────────────┬───────────────┘
-                       ▼
-        Bit-for-bit Differential Verifier (exit, stdout, FB SHA-256, traps)
-                       │
-                       ▼
+        ├──────────────────────────────┬────────────────────────────────┐
+        ▼                              ▼                                ▼
+[3a. ur-runtime] Interpreter    [3b. ur-codegen] AOT C11         [3c. ur-codegen] Native x86-64 JIT
+  - Canonical flags & cache       - Leader-based CFG split         - Pure-Rust machine-code emitter
+  - GBA bus / DMA3 / Mode 3-4     - Portable ISO C11 (ur_aot_rt.h) - W^X (VirtualAlloc / mmap)
+  - POSIX/Orbis sparse 64-bit     - Auto-discovers gcc/clang/zig/  - SysV & Win64 ABI (<=4-arg CBs)
+  - Structured ShimTrap hints       tcc/MSYS2/LLVM/VS vswhere      - Zero-compiler UNIRECOMP_AOT_V1
+                                                                     standalone bundled executables
+        └──────────────────────────────┴────────────────────────────────┘
+                                       ▼
+          Bit-for-bit Differential Verifier (exit, stdout, FB SHA-256, traps)
+                                       │
+                                       ▼
 [4. ur-ai] Review Bundle & Local-AI Shim Synthesis Loop
-           - Emits structured bundle.json + prompt.md + Rust shim skeletons
-           - Optional HTTP/1.1 POST to local Ollama / LM Studio / llama.cpp
 ```
 
 ## Key Design Decisions
 
-1. **Zero external crates:** Guarantees instant reproducible offline builds on Linux and Windows PCs without needing crates.io caches or OpenSSL/TLS setup.
-2. **100% portable ISO C11 AOT backend (`ur-codegen`):**
-   - Avoids `__uint128_t`, GNU statement expressions, and UB shifts so generated `recomp.c` compiles cleanly with Clang, GCC, MinGW, and MSVC.
-   - Splits overlapping static CFG blocks using leader sets (`BTreeSet<u64>`) so guest instructions are never duplicated across switch cases.
-   - Emits unreachable `IrOp::Unimplemented` blocks as clean runtime traps rather than compile errors.
-3. **Canonical comparison flags across ISAs:** `Flags.c` is defined as unsigned carry-out for addition and `lhs >= rhs` (no borrow) for subtraction. Both ARM `CS/CC/HI/LS` and x86-64 `JAE/JB/JA/JBE` map identically in Rust and C11.
-4. **Structured traps instead of silent stubs:** Unknown GBA MMIO registers (`SOUNDCNT_H`, `FIFO_A`), unknown BIOS SWIs (`0x1F`), and unknown Orbis/Linux syscalls (`532`) emit `ShimTrap` entries containing the guest PC, register snapshot, symbol hint, and ready-to-paste Rust match-arm stub.
-5. **Legal clean-room boundary:**
-   - All `.gba` fixtures zero out the logo region (`0x04..0x9F`).
-   - Retail encrypted `.pkg` files return `CoreError::EncryptedUnsupported`.
-   - PS5 target execution requires official Sony DevKit tooling outside this open repository; keeping the runtime HAL isolated ensures PC and cloud CI remain unblocked.
-
-## Roadmap Beyond v0.2.0
-
-- **Phase 3 (Differential CI against reference emulators):** Run `mGBA` headlessly in cloud sandboxes and compare register traces and framebuffer SSIM/SHA-256 automatically.
-- **Phase 4 (Broader ISA & Win32 PE HLE):** Expand Thumb/ARM7 and x86-64 coverage, add `AArch64`/`MIPS` lifters and clean-room `kernel32`/`user32`/`d3d` shims.
-- **Phase 5 (Self-healing AI & LoRA/RLVR):** Feed CI-verified `(binary + trace + trap → passing shim patch)` pairs into a specialized local coding model.
+1. **Zero external crates:** Reproducible offline builds on Linux and Windows PCs with no crates.io cache or OpenSSL/TLS setup.
+2. **Works on clean Windows PCs without a C compiler (`v0.2.1`):**
+   - `driver.rs` searches bundled `tcc`, `PATH`, MSYS2 (`ucrt64`/`mingw64`/`clang64`), MinGW, Strawberry, LLVM, Scoop, Chocolatey, WinGet packages, and Visual Studio `vswhere.exe` (`vcvars64.bat`).
+   - When `--backend auto` finds no C11 compiler (or when `--backend jit` is passed), `bundle_exe.rs` appends the guest payload + metadata (`UNIRECOMP_AOT_V1`) to a clean copy of `unirecomp(.exe)`, producing a self-contained executable powered by `x86_64_jit.rs`.
+3. **Portable SysV & Win64 JIT ABI:** Every runtime callback takes at most 4 integer arguments (pure register passing on both ABIs), with 5 callee-saved pushes + `sub rsp, 48` (16-byte aligned + 32-byte Win64 shadow space). Flag-setting ALU ops delegate to `ur_runtime::cpu::CpuState::exec_alu` for guaranteed bit-exact flag parity.
+4. **Canonical comparison flags across ISAs:** `Flags.c` is unsigned carry-out for addition and `lhs >= rhs` (no borrow) for subtraction across interpreter, C11 AOT, and x86-64 JIT.
+5. **Legal clean-room boundary:** Zeroed GBA logo region (`0x04..0x9F`), encrypted retail `.pkg` rejection (`EncryptedUnsupported`), and isolated HAL keeping open PC/cloud development decoupled from Sony DevKit tooling.

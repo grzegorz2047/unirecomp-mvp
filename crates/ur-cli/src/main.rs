@@ -5,7 +5,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 use ur_ai::{build_review_bundle, request_local_ai_review};
-use ur_codegen::{recompile_target, verify_aot_against_interpreter, RecompileOptions};
+use ur_codegen::{
+    discover_all_compilers, jit_self_check, maybe_run_embedded_bundle, recompile_target,
+    run_target_jit, verify_aot_against_interpreter, RecompileBackend, RecompileOptions,
+};
 use ur_core::fixtures::{
     extract_all_fixtures, load_demo_folder, load_demo_homebrew_pkg, load_demo_mode3_gba,
     load_demo_trap_gba,
@@ -17,6 +20,14 @@ use ur_runtime::{lift_target_cfg, run_target, RunConfig};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() {
+    match maybe_run_embedded_bundle() {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(err) => {
+            eprintln!("error: {err}");
+            process::exit(1);
+        }
+    }
     let args: Vec<String> = env::args().skip(1).collect();
     if let Err(err) = dispatch(&args) {
         eprintln!("error: {err}");
@@ -39,6 +50,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             println!("unirecomp {VERSION}");
             Ok(())
         }
+        "doctor" => cmd_doctor(rest),
         "inspect" => cmd_inspect(rest),
         "lift" => cmd_lift(rest),
         "run" => cmd_run(rest),
@@ -52,13 +64,14 @@ fn dispatch(args: &[String]) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "unirecomp {VERSION} — Universal multi-format lifting, UniIR AOT C11 recompiler & local-AI review
+        "unirecomp {VERSION} — Universal multi-format lifting, UniIR AOT C11 / Native x86-64 JIT & local-AI review
 
 USAGE:
+  unirecomp doctor [--json]
   unirecomp inspect <path> [--json]
   unirecomp lift <path> [--max-insns N] [--format text|json]
-  unirecomp run <path> [--max-steps N] [--max-frames N] [--out-fb out.bmp] [--report report.json] [--trace N] [--strict] [--abi linux|orbis]
-  unirecomp recompile <path> --out-dir <DIR> [--build] [--verify] [--cc <COMPILER>] [--max-insns N] [--max-steps N] [--max-frames N] [--abi linux|orbis] [--json]
+  unirecomp run <path> [--jit] [--max-steps N] [--max-frames N] [--out-fb out.bmp] [--report report.json] [--trace N] [--strict] [--abi linux|orbis]
+  unirecomp recompile <path> --out-dir <DIR> [--build] [--verify] [--backend auto|c11|jit] [--cc <COMPILER>] [--max-insns N] [--max-steps N] [--max-frames N] [--abi linux|orbis] [--json]
   unirecomp review <path> [--out-bundle bundle.json] [--out-prompt prompt.md] [--endpoint URL --model MODEL [--api-key KEY] [--out-review review.md]]
   unirecomp selftest [--out-dir DIR] [--json]
   unirecomp extract-fixtures <DIR>
@@ -70,6 +83,56 @@ SUPPORTED INPUTS:
   .exe                 Windows PE/COFF header inspection
   <folder>             Directory bundle (auto-detects manifest.json, eboot.bin, *.elf, *.gba, *.pkg, *.exe)"
     );
+}
+
+fn cmd_doctor(args: &[String]) -> Result<(), String> {
+    let as_json = args.iter().any(|a| a == "--json");
+    let jit_res = jit_self_check();
+    let jit_ok = jit_res.is_ok();
+    let jit_msg = match &jit_res {
+        Ok(m) => m.clone(),
+        Err(e) => e.clone(),
+    };
+    let compilers = discover_all_compilers();
+    let default_backend = if !compilers.is_empty() {
+        "c11"
+    } else if jit_ok {
+        "jit (zero-compiler auto-fallback)"
+    } else {
+        "none"
+    };
+
+    if as_json {
+        let obj = JsonValue::obj(vec![
+            ("version", JsonValue::String(VERSION.to_string())),
+            ("os", JsonValue::String(env::consts::OS.to_string())),
+            ("arch", JsonValue::String(env::consts::ARCH.to_string())),
+            ("jit_available", JsonValue::Bool(jit_ok)),
+            ("jit_status", JsonValue::String(jit_msg)),
+            (
+                "compilers",
+                JsonValue::Array(compilers.iter().map(|c| c.to_json()).collect()),
+            ),
+            ("default_backend", JsonValue::String(default_backend.to_string())),
+        ]);
+        println!("{}", obj.to_json_pretty());
+    } else {
+        println!("UniRecomp {VERSION} doctor ({} / {})", env::consts::OS, env::consts::ARCH);
+        println!(
+            "  Native x86-64 JIT: [{}] {jit_msg}",
+            if jit_ok { "OK" } else { "UNAVAILABLE" }
+        );
+        if compilers.is_empty() {
+            println!("  C11 compilers:     none found (checked bundled tcc, PATH, MSYS2/MinGW/LLVM/Zig/WinGet, VS vswhere)");
+        } else {
+            println!("  C11 compilers ({}):", compilers.len());
+            for c in &compilers {
+                println!("    - [{}] {} ({})", c.kind.as_str(), c.path, c.source);
+            }
+        }
+        println!("  Default --build backend: {default_backend}");
+    }
+    Ok(())
 }
 
 fn cmd_inspect(args: &[String]) -> Result<(), String> {
@@ -162,9 +225,14 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         cfg.abi_override = Some(v.to_string());
     }
     cfg.strict = args.iter().any(|a| a == "--strict");
+    let use_jit = args.iter().any(|a| a == "--jit");
 
     let target = load_target(Path::new(path)).map_err(|e| e.to_string())?;
-    let (report, fb) = run_target(&target, &cfg)?;
+    let (report, fb) = if use_jit {
+        run_target_jit(&target, &cfg)?
+    } else {
+        run_target(&target, &cfg)?
+    };
 
     if let Some(fb_path) = parse_flag_value(args, "--out-fb") {
         if let Some(img) = &fb {
@@ -185,7 +253,13 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         println!("Saved run report -> {rep_path}");
     }
 
-    println!("Kind: {} | Arch: {} | ABI: {}", report.target_kind, report.arch, report.abi);
+    println!(
+        "Mode: {} | Kind: {} | Arch: {} | ABI: {}",
+        if use_jit { "native-x86_64-jit" } else { "interpreter" },
+        report.target_kind,
+        report.arch,
+        report.abi
+    );
     println!(
         "Steps: {} | Blocks: {} | Frames: {} | Exit: {:?} ({})",
         report.steps_executed, report.blocks_lifted, report.frames_rendered, report.exit_code, report.halt_reason
@@ -227,6 +301,13 @@ fn cmd_recompile(args: &[String]) -> Result<(), String> {
     let build = verify || args.iter().any(|a| a == "--build");
     let as_json = args.iter().any(|a| a == "--json");
 
+    let backend = match parse_flag_value(args, "--backend").unwrap_or("auto") {
+        "auto" => RecompileBackend::Auto,
+        "c11" => RecompileBackend::C11,
+        "jit" | "native-jit" => RecompileBackend::NativeJit,
+        other => return Err(format!("invalid --backend '{other}' (expected auto, c11, or jit)")),
+    };
+
     let max_insns = parse_flag_value(args, "--max-insns")
         .map(|s| s.parse::<usize>().map_err(|e| format!("invalid --max-insns: {e}")))
         .transpose()?
@@ -248,6 +329,7 @@ fn cmd_recompile(args: &[String]) -> Result<(), String> {
         out_dir,
         max_insns,
         build,
+        backend,
         cc,
         abi_override,
         ..RecompileOptions::default()
@@ -283,14 +365,21 @@ fn cmd_recompile(args: &[String]) -> Result<(), String> {
         );
         println!("Runtime header:  {}", result.header_path.display());
         println!("Manifest:        {}", result.manifest_path.display());
-        if let (Some(bin), Some(cc_name), Some(ms)) =
-            (&result.binary_path, &result.compiler_used, result.compile_ms)
-        {
-            println!("Native binary:   {} (built with {cc_name} in {ms} ms)", bin.display());
+        if let (Some(bin), Some(back), Some(cc_name), Some(ms)) = (
+            &result.binary_path,
+            &result.backend_used,
+            &result.compiler_used,
+            result.compile_ms,
+        ) {
+            println!("Backend:         {back}");
+            println!("Native binary:   {} (via {cc_name} in {ms} ms)", bin.display());
+            if back.contains("auto-fallback") {
+                println!("Note:            No C11 compiler detected; built standalone native x86-64 JIT executable instead. Run `unirecomp doctor` for details.");
+            }
         }
         if let Some(d) = &diff {
             println!(
-                "Differential verify: [{}] interp={} ms vs aot={} ms | exit={} stdout={} fb_sha={} traps={}",
+                "Differential verify: [{}] interp={} ms vs target={} ms | exit={} stdout={} fb_sha={} traps={}",
                 if d.passed { "PASS" } else { "FAIL" },
                 d.interp_ms,
                 d.aot_ms,

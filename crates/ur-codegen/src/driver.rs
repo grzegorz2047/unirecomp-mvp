@@ -1,13 +1,56 @@
-//! Host C compiler driver and bit-for-bit Interpreter-vs-AOT differential verifier.
+//! Smart host C11 compiler discovery (incl. Windows outside-PATH & VS vswhere/vcvars64),
+//! zero-compiler native JIT bundling fallback, and bit-for-bit differential verifier.
 
-use crate::emit_c::{emit_c_project, RecompileOptions};
+use crate::bundle_exe::build_standalone_jit_binary;
+use crate::emit_c::{emit_c_project, RecompileBackend, RecompileOptions};
 use std::collections::BTreeSet;
+use std::env;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 use ur_core::formats::detect::LoadedTarget;
 use ur_core::json::{parse_json, JsonValue};
 use ur_runtime::{lift_target_cfg, run_target, RunConfig};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompilerKind {
+    GccLike,
+    ZigCc,
+    Tcc,
+    MsvcDirect,
+    MsvcViaVcvars,
+}
+
+impl CompilerKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CompilerKind::GccLike => "gcc/clang",
+            CompilerKind::ZigCc => "zig-cc",
+            CompilerKind::Tcc => "tcc",
+            CompilerKind::MsvcDirect => "msvc-cl",
+            CompilerKind::MsvcViaVcvars => "msvc-vcvars64",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CompilerProbe {
+    pub kind: CompilerKind,
+    /// Executable path or `vcvars64.bat` path when `kind == MsvcViaVcvars`.
+    pub path: String,
+    pub source: String,
+}
+
+impl CompilerProbe {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("kind", JsonValue::String(self.kind.as_str().to_string())),
+            ("path", JsonValue::String(self.path.clone())),
+            ("source", JsonValue::String(self.source.clone())),
+        ])
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct RecompileResult {
@@ -16,6 +59,7 @@ pub struct RecompileResult {
     pub c_source_path: PathBuf,
     pub manifest_path: PathBuf,
     pub binary_path: Option<PathBuf>,
+    pub backend_used: Option<String>,
     pub compiler_used: Option<String>,
     pub blocks_emitted: usize,
     pub insns_emitted: usize,
@@ -38,20 +82,19 @@ impl RecompileResult {
                     .unwrap_or(JsonValue::Null),
             ),
             (
+                "backend_used",
+                self.backend_used.clone().map(JsonValue::String).unwrap_or(JsonValue::Null),
+            ),
+            (
                 "compiler_used",
-                self.compiler_used
-                    .clone()
-                    .map(JsonValue::String)
-                    .unwrap_or(JsonValue::Null),
+                self.compiler_used.clone().map(JsonValue::String).unwrap_or(JsonValue::Null),
             ),
             ("blocks_emitted", JsonValue::Number(self.blocks_emitted as f64)),
             ("insns_emitted", JsonValue::Number(self.insns_emitted as f64)),
             ("unimplemented_emitted", JsonValue::Number(self.unimplemented_emitted as f64)),
             (
                 "compile_ms",
-                self.compile_ms
-                    .map(|m| JsonValue::Number(m as f64))
-                    .unwrap_or(JsonValue::Null),
+                self.compile_ms.map(|m| JsonValue::Number(m as f64)).unwrap_or(JsonValue::Null),
             ),
         ])
     }
@@ -105,25 +148,59 @@ pub fn recompile_target(
     let emitted = emit_c_project(target, &program, opts)?;
 
     let mut binary_path = None;
+    let mut backend_used = None;
     let mut compiler_used = None;
     let mut compile_ms = None;
 
     if opts.build {
-        let cc = match &opts.cc {
-            Some(explicit) => explicit.clone(),
-            None => detect_compiler()?,
-        };
         let exe_name = if cfg!(windows) {
             format!("{}.exe", emitted.binary_stem)
         } else {
             emitted.binary_stem.clone()
         };
         let out_bin = opts.out_dir.join(exe_name);
-        let t0 = Instant::now();
-        compile_c(&cc, &emitted.c_source_path, &out_bin)?;
-        compile_ms = Some(t0.elapsed().as_millis());
-        compiler_used = Some(cc);
-        binary_path = Some(out_bin);
+
+        match opts.backend {
+            RecompileBackend::NativeJit => {
+                let t0 = Instant::now();
+                build_standalone_jit_binary(target, opts.abi_override.as_deref(), &out_bin)?;
+                compile_ms = Some(t0.elapsed().as_millis());
+                backend_used = Some("native-x86_64-jit".to_string());
+                compiler_used = Some("builtin-rust-jit".to_string());
+                binary_path = Some(out_bin);
+            }
+            RecompileBackend::C11 => {
+                let probe = resolve_explicit_or_first_compiler(opts.cc.as_deref())?;
+                let t0 = Instant::now();
+                compile_c_with_probe(&probe, &emitted.c_source_path, &out_bin)?;
+                compile_ms = Some(t0.elapsed().as_millis());
+                backend_used = Some("aot-c11".to_string());
+                compiler_used = Some(format!("{} ({})", probe.path, probe.source));
+                binary_path = Some(out_bin);
+            }
+            RecompileBackend::Auto => {
+                let found = if let Some(explicit) = opts.cc.as_deref() {
+                    Some(classify_explicit_compiler(explicit)?)
+                } else {
+                    discover_all_compilers().into_iter().next()
+                };
+                if let Some(probe) = found {
+                    let t0 = Instant::now();
+                    compile_c_with_probe(&probe, &emitted.c_source_path, &out_bin)?;
+                    compile_ms = Some(t0.elapsed().as_millis());
+                    backend_used = Some("aot-c11".to_string());
+                    compiler_used = Some(format!("{} ({})", probe.path, probe.source));
+                    binary_path = Some(out_bin);
+                } else {
+                    let t0 = Instant::now();
+                    build_standalone_jit_binary(target, opts.abi_override.as_deref(), &out_bin)?;
+                    compile_ms = Some(t0.elapsed().as_millis());
+                    backend_used = Some("native-x86_64-jit (auto-fallback: no C11 compiler)".to_string());
+                    compiler_used = Some("builtin-rust-jit".to_string());
+                    binary_path = Some(out_bin);
+                }
+            }
+        }
     }
 
     Ok(RecompileResult {
@@ -132,6 +209,7 @@ pub fn recompile_target(
         c_source_path: emitted.c_source_path,
         manifest_path: emitted.manifest_path,
         binary_path,
+        backend_used,
         compiler_used,
         blocks_emitted: emitted.blocks_emitted,
         insns_emitted: emitted.insns_emitted,
@@ -140,65 +218,301 @@ pub fn recompile_target(
     })
 }
 
-fn detect_compiler() -> Result<String, String> {
-    let candidates: &[&str] = if cfg!(windows) {
-        &["gcc", "clang", "cl"]
-    } else {
-        &["clang", "gcc", "cc"]
-    };
-    for cand in candidates {
-        let check = Command::new(cand).arg("--version").output();
-        if let Ok(out) = check {
-            if out.status.success() {
-                return Ok((*cand).to_string());
-            }
-        }
-        if *cand == "cl" {
-            // MSVC `cl` writes banner on stderr/exit 0 when invoked with no args
-            if Command::new(cand).output().is_ok() {
-                return Ok((*cand).to_string());
-            }
-        }
+fn resolve_explicit_or_first_compiler(explicit: Option<&str>) -> Result<CompilerProbe, String> {
+    if let Some(cc) = explicit {
+        return classify_explicit_compiler(cc);
     }
-    Err("no C11 compiler found on PATH (tried clang/gcc/cc/cl); pass --cc <compiler>".into())
+    discover_all_compilers().into_iter().next().ok_or_else(|| {
+        "no C11 compiler found (checked bundled tcc, PATH, MSYS2/MinGW/LLVM/Zig/WinGet, and VS vswhere.exe). Use `--backend jit` or `--backend auto` to build a zero-compiler standalone JIT executable, or pass `--cc <path>`.".into()
+    })
 }
 
-fn compile_c(cc: &str, c_src: &Path, out_bin: &Path) -> Result<(), String> {
+fn classify_explicit_compiler(cc: &str) -> Result<CompilerProbe, String> {
     let base = Path::new(cc)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(cc)
         .to_ascii_lowercase();
-    let is_msvc = base == "cl" || base == "cl.exe";
-
-    let mut cmd = Command::new(cc);
-    if is_msvc {
-        cmd.arg("/nologo")
-            .arg("/std:c11")
-            .arg("/O2")
-            .arg(format!("/Fe:{}", out_bin.display()))
-            .arg(c_src);
+    let kind = if base == "zig" || base == "zig.exe" {
+        CompilerKind::ZigCc
+    } else if base == "tcc" || base == "tcc.exe" {
+        CompilerKind::Tcc
+    } else if base == "vcvars64.bat" {
+        CompilerKind::MsvcViaVcvars
+    } else if base == "cl" || base == "cl.exe" {
+        if has_msvc_env() {
+            CompilerKind::MsvcDirect
+        } else if let Some(vcvars) = find_vs_vcvars64() {
+            return Ok(CompilerProbe {
+                kind: CompilerKind::MsvcViaVcvars,
+                path: vcvars,
+                source: "vswhere".into(),
+            });
+        } else {
+            return Err("cl.exe found, but INCLUDE/LIB are not set and vcvars64.bat was not located; run inside Developer PowerShell or use --backend jit".into());
+        }
     } else {
-        cmd.arg("-std=c11")
-            .arg("-O2")
-            .arg("-Wall")
-            .arg("-Wextra")
-            .arg("-Wno-unused-label")
-            .arg("-Wno-unused-variable")
-            .arg("-o")
+        CompilerKind::GccLike
+    };
+    Ok(CompilerProbe {
+        kind,
+        path: cc.to_string(),
+        source: "explicit --cc".into(),
+    })
+}
+
+fn has_msvc_env() -> bool {
+    env::var_os("INCLUDE").is_some() && env::var_os("LIB").is_some()
+}
+
+/// Discovers usable C11 compilers across bundled toolchains, PATH, common Windows paths, and VS vswhere.
+pub fn discover_all_compilers() -> Vec<CompilerProbe> {
+    let mut found = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    let mut push_unique = |kind: CompilerKind, path: String, source: &str| {
+        let key = path.to_ascii_lowercase();
+        if seen.insert(key) {
+            found.push(CompilerProbe { kind, path, source: source.to_string() });
+        }
+    };
+
+    // 1. Bundled TinyCC next to the unirecomp executable
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let exe_name = if cfg!(windows) { "tcc.exe" } else { "tcc" };
+            for rel in [
+                format!("toolchain/tcc/{exe_name}"),
+                format!("tcc/{exe_name}"),
+            ] {
+                let cand = dir.join(&rel);
+                if cand.is_file() {
+                    push_unique(CompilerKind::Tcc, cand.display().to_string(), "bundled");
+                }
+            }
+        }
+    }
+
+    // 2. PATH compilers
+    let path_candidates: &[(&str, CompilerKind)] = if cfg!(windows) {
+        &[
+            ("gcc", CompilerKind::GccLike),
+            ("clang", CompilerKind::GccLike),
+            ("zig", CompilerKind::ZigCc),
+            ("tcc", CompilerKind::Tcc),
+            ("cl", CompilerKind::MsvcDirect),
+        ]
+    } else {
+        &[
+            ("clang", CompilerKind::GccLike),
+            ("gcc", CompilerKind::GccLike),
+            ("cc", CompilerKind::GccLike),
+            ("zig", CompilerKind::ZigCc),
+            ("tcc", CompilerKind::Tcc),
+        ]
+    };
+    for (name, kind) in path_candidates {
+        if *kind == CompilerKind::MsvcDirect && !has_msvc_env() {
+            continue;
+        }
+        if command_exists(name, kind) {
+            push_unique(kind.clone(), (*name).to_string(), "PATH");
+        }
+    }
+
+    // 3. Windows common install directories outside PATH
+    #[cfg(windows)]
+    {
+        let mut static_dirs: Vec<(&str, CompilerKind, &str)> = vec![
+            (r"C:\msys64\ucrt64\bin\gcc.exe", CompilerKind::GccLike, "MSYS2 UCRT64"),
+            (r"C:\msys64\mingw64\bin\gcc.exe", CompilerKind::GccLike, "MSYS2 MinGW64"),
+            (r"C:\msys64\clang64\bin\clang.exe", CompilerKind::GccLike, "MSYS2 Clang64"),
+            (r"C:\mingw64\bin\gcc.exe", CompilerKind::GccLike, "MinGW64"),
+            (r"C:\Strawberry\c\bin\gcc.exe", CompilerKind::GccLike, "Strawberry"),
+            (r"C:\Program Files\LLVM\bin\clang.exe", CompilerKind::GccLike, "LLVM"),
+            (r"C:\Program Files (x86)\LLVM\bin\clang.exe", CompilerKind::GccLike, "LLVM (x86)"),
+            (r"C:\ProgramData\chocolatey\bin\gcc.exe", CompilerKind::GccLike, "Chocolatey"),
+            (r"C:\ProgramData\chocolatey\bin\tcc.exe", CompilerKind::Tcc, "Chocolatey"),
+        ];
+        for (p, k, src) in static_dirs.drain(..) {
+            if Path::new(p).is_file() {
+                push_unique(k, p.to_string(), src);
+            }
+        }
+        if let Ok(profile) = env::var("USERPROFILE") {
+            let scoop = Path::new(&profile).join("scoop").join("shims");
+            for (name, k) in [
+                ("gcc.exe", CompilerKind::GccLike),
+                ("clang.exe", CompilerKind::GccLike),
+                ("zig.exe", CompilerKind::ZigCc),
+            ] {
+                let cand = scoop.join(name);
+                if cand.is_file() {
+                    push_unique(k, cand.display().to_string(), "Scoop");
+                }
+            }
+        }
+        if let Ok(local_app) = env::var("LOCALAPPDATA") {
+            let winget_pkgs = Path::new(&local_app).join("Microsoft").join("WinGet").join("Packages");
+            if winget_pkgs.is_dir() {
+                let mut hits = Vec::new();
+                scan_dir_shallow(&winget_pkgs, 4, &mut hits);
+                for (p, k) in hits {
+                    push_unique(k, p, "WinGet");
+                }
+            }
+        }
+        // 4. Visual Studio via vswhere.exe + vcvars64.bat
+        if let Some(vcvars) = find_vs_vcvars64() {
+            push_unique(CompilerKind::MsvcViaVcvars, vcvars, "Visual Studio (vswhere)");
+        }
+    }
+
+    found
+}
+
+#[cfg(windows)]
+fn scan_dir_shallow(dir: &Path, depth_left: usize, out: &mut Vec<(String, CompilerKind)>) {
+    if depth_left == 0 {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            scan_dir_shallow(&p, depth_left - 1, out);
+        } else if p.is_file() {
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+            let path_l = p.to_string_lossy().to_ascii_lowercase();
+            if !(path_l.contains("winlibs") || path_l.contains("mingw") || path_l.contains("llvm") || path_l.contains("zig")) {
+                continue;
+            }
+            match name.as_str() {
+                "gcc.exe" | "clang.exe" => out.push((p.display().to_string(), CompilerKind::GccLike)),
+                "zig.exe" => out.push((p.display().to_string(), CompilerKind::ZigCc)),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn find_vs_vcvars64() -> Option<String> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let vswhere = Path::new(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe");
+    if !vswhere.is_file() {
+        return None;
+    }
+    let out = Command::new(vswhere)
+        .args([
+            "-latest",
+            "-products",
+            "*",
+            "-requires",
+            "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+            "-property",
+            "installationPath",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let base = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if base.is_empty() {
+        return None;
+    }
+    let vcvars = Path::new(&base)
+        .join("VC")
+        .join("Auxiliary")
+        .join("Build")
+        .join("vcvars64.bat");
+    if vcvars.is_file() {
+        Some(vcvars.display().to_string())
+    } else {
+        None
+    }
+}
+
+fn command_exists(name: &str, kind: &CompilerKind) -> bool {
+    let args: &[&str] = match kind {
+        CompilerKind::ZigCc => &["version"],
+        CompilerKind::Tcc => &["-v"],
+        CompilerKind::MsvcDirect => &[],
+        _ => &["--version"],
+    };
+    let res = Command::new(name).args(args).output();
+    match res {
+        Ok(out) => *kind == CompilerKind::Tcc || *kind == CompilerKind::MsvcDirect || out.status.success(),
+        Err(_) => false,
+    }
+}
+
+fn compile_c_with_probe(probe: &CompilerProbe, c_src: &Path, out_bin: &Path) -> Result<(), String> {
+    let obj_path = out_bin.with_extension("obj");
+    let mut cmd = match probe.kind {
+        CompilerKind::GccLike => {
+            let mut c = Command::new(&probe.path);
+            c.args([
+                "-std=c11",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Wno-unused-label",
+                "-Wno-unused-variable",
+                "-o",
+            ])
             .arg(out_bin)
             .arg(c_src);
-    }
+            c
+        }
+        CompilerKind::ZigCc => {
+            let mut c = Command::new(&probe.path);
+            c.args(["cc", "-std=c11", "-O2", "-Wno-unused-label", "-Wno-unused-variable", "-o"])
+                .arg(out_bin)
+                .arg(c_src);
+            c
+        }
+        CompilerKind::Tcc => {
+            let mut c = Command::new(&probe.path);
+            c.args(["-std=c11", "-O2", "-o"]).arg(out_bin).arg(c_src);
+            c
+        }
+        CompilerKind::MsvcDirect => {
+            let mut c = Command::new(&probe.path);
+            c.arg("/nologo")
+                .arg("/std:c11")
+                .arg("/O2")
+                .arg(format!("/Fo:{}", obj_path.display()))
+                .arg(format!("/Fe:{}", out_bin.display()))
+                .arg(c_src);
+            c
+        }
+        CompilerKind::MsvcViaVcvars => {
+            let inner = format!(
+                "\"{}\" >NUL && cl /nologo /std:c11 /O2 /Fo:\"{}\" /Fe:\"{}\" \"{}\"",
+                probe.path,
+                obj_path.display(),
+                out_bin.display(),
+                c_src.display()
+            );
+            let mut c = Command::new("cmd");
+            c.arg("/C").arg(inner);
+            c
+        }
+    };
 
     let out = cmd
         .output()
-        .map_err(|e| format!("failed to invoke compiler '{cc}': {e}"))?;
+        .map_err(|e| format!("failed to invoke compiler '{}': {e}", probe.path))?;
+    let _ = fs::remove_file(&obj_path);
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let stdout = String::from_utf8_lossy(&out.stdout);
         return Err(format!(
-            "C11 compilation failed ({cc}, status={}):\n{stdout}{stderr}",
-            out.status
+            "C11 compilation failed ({}, status={}):\n{stdout}{stderr}",
+            probe.path, out.status
         ));
     }
     Ok(())
@@ -213,7 +527,7 @@ pub fn verify_aot_against_interpreter(
     let (interp, _) = run_target(target, cfg)?;
     let interp_ms = t_interp.elapsed().as_millis();
 
-    let abs_bin = std::fs::canonicalize(binary_path).unwrap_or_else(|_| binary_path.to_path_buf());
+    let abs_bin = fs::canonicalize(binary_path).unwrap_or_else(|_| binary_path.to_path_buf());
     let mut cmd = Command::new(&abs_bin);
     cmd.arg("--json")
         .arg("--max-steps")
@@ -232,7 +546,7 @@ pub fn verify_aot_against_interpreter(
     let t_aot = Instant::now();
     let out = cmd
         .output()
-        .map_err(|e| format!("failed to execute AOT binary {}: {e}", binary_path.display()))?;
+        .map_err(|e| format!("failed to execute AOT binary {}: {e}", abs_bin.display()))?;
     let aot_ms = t_aot.elapsed().as_millis();
     if !out.status.success() {
         return Err(format!(

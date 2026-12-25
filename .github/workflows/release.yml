@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to build and attach assets to (e.g. v0.2.0)"
+        description: "Existing release tag to build and attach assets to (e.g. v0.2.1)"
         required: true
         type: string
 
@@ -43,7 +43,7 @@ jobs:
       - name: Build release binary
         run: cargo build --release --bin unirecomp
 
-      - name: Stage release bundle, run selftest & AOT C11 samples
+      - name: Stage release bundle, run doctor, selftest, C11 & JIT verification
         shell: bash
         env:
           TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.release.tag_name }}
@@ -55,12 +55,16 @@ jobs:
           mkdir -p "${BUNDLE}/selftest_out" "${BUNDLE}/fixtures" "${BUNDLE}/aot_samples" out
           cp "target/release/${BIN}" "${BUNDLE}/${BIN}"
           cp README.md ARCHITECTURE.md "${BUNDLE}/"
+          "./${BUNDLE}/${BIN}" doctor
           "./${BUNDLE}/${BIN}" selftest --out-dir "${BUNDLE}/selftest_out" --json > "${BUNDLE}/selftest_report.json"
           "./${BUNDLE}/${BIN}" extract-fixtures "${BUNDLE}/fixtures"
-          "./${BUNDLE}/${BIN}" recompile "${BUNDLE}/fixtures/demo_mode3.gba" --out-dir "${BUNDLE}/aot_samples/demo_mode3" --build --verify
-          "./${BUNDLE}/${BIN}" recompile "${BUNDLE}/fixtures/demo_homebrew.pkg" --out-dir "${BUNDLE}/aot_samples/demo_homebrew" --build --verify
-          "./${BUNDLE}/${BIN}" recompile "${BUNDLE}/fixtures/demo_trap.gba" --out-dir "${BUNDLE}/aot_samples/demo_trap" --build --verify
-          "./${BUNDLE}/${BIN}" recompile "${BUNDLE}/fixtures/demo_folder" --out-dir "${BUNDLE}/aot_samples/demo_folder" --build --verify
+          "./${BUNDLE}/${BIN}" recompile "${BUNDLE}/fixtures/demo_mode3.gba" --out-dir "${BUNDLE}/aot_samples/demo_mode3" --backend c11 --build --verify
+          "./${BUNDLE}/${BIN}" recompile "${BUNDLE}/fixtures/demo_homebrew.pkg" --out-dir "${BUNDLE}/aot_samples/demo_homebrew" --backend c11 --build --verify
+          "./${BUNDLE}/${BIN}" recompile "${BUNDLE}/fixtures/demo_trap.gba" --out-dir "${BUNDLE}/aot_samples/demo_trap" --backend c11 --build --verify
+          "./${BUNDLE}/${BIN}" recompile "${BUNDLE}/fixtures/demo_folder" --out-dir "${BUNDLE}/aot_samples/demo_folder" --backend c11 --build --verify
+          # Verify zero-compiler native JIT standalone packaging in temp dir (keep release archive lean)
+          "./${BUNDLE}/${BIN}" recompile "${BUNDLE}/fixtures/demo_mode3.gba" --out-dir "${RUNNER_TEMP}/jit_check_mode3" --backend jit --build --verify
+          "./${BUNDLE}/${BIN}" recompile "${BUNDLE}/fixtures/demo_homebrew.pkg" --out-dir "${RUNNER_TEMP}/jit_check_pkg" --backend jit --build --verify
 
           if [ "${EXT}" = "tar.gz" ]; then
             tar -czf "out/${BUNDLE}.tar.gz" "${BUNDLE}"

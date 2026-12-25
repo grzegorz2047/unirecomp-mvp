@@ -1,9 +1,16 @@
+pub mod bundle_exe;
 pub mod driver;
 pub mod emit_c;
 pub mod runtime_c;
+pub mod x86_64_jit;
 
-pub use driver::{recompile_target, verify_aot_against_interpreter, DifferentialResult, RecompileResult};
-pub use emit_c::RecompileOptions;
+pub use bundle_exe::{build_standalone_jit_binary, maybe_run_embedded_bundle};
+pub use driver::{
+    discover_all_compilers, recompile_target, verify_aot_against_interpreter, CompilerKind,
+    CompilerProbe, DifferentialResult, RecompileResult,
+};
+pub use emit_c::{RecompileBackend, RecompileOptions};
+pub use x86_64_jit::{jit_self_check, run_target_jit};
 
 #[cfg(test)]
 mod tests {
@@ -31,6 +38,7 @@ mod tests {
                 out_dir,
                 max_insns: 2000,
                 build: true,
+                backend: RecompileBackend::C11,
                 cc: None,
                 abi_override: None,
                 embed_limit_bytes: 256 * 1024,

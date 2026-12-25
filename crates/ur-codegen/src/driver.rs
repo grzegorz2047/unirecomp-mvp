@@ -227,7 +227,33 @@ fn resolve_explicit_or_first_compiler(explicit: Option<&str>) -> Result<Compiler
     })
 }
 
+fn to_abs_path(p: &Path) -> PathBuf {
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        env::current_dir().map(|cwd| cwd.join(p)).unwrap_or_else(|_| p.to_path_buf())
+    }
+}
+
 fn classify_explicit_compiler(cc: &str) -> Result<CompilerProbe, String> {
+    if cc.eq_ignore_ascii_case("msvc") {
+        if has_msvc_env() && command_exists("cl", &CompilerKind::MsvcDirect) {
+            return Ok(CompilerProbe {
+                kind: CompilerKind::MsvcDirect,
+                path: "cl".to_string(),
+                source: "explicit --cc msvc (env)".into(),
+            });
+        }
+        if let Some(vcvars) = find_vs_vcvars64() {
+            return Ok(CompilerProbe {
+                kind: CompilerKind::MsvcViaVcvars,
+                path: vcvars,
+                source: "explicit --cc msvc (vswhere)".into(),
+            });
+        }
+        return Err("MSVC requested (--cc msvc), but neither Developer Prompt env nor vswhere.exe vcvars64.bat was found".into());
+    }
+
     let base = Path::new(cc)
         .file_name()
         .and_then(|s| s.to_str())
@@ -449,8 +475,21 @@ fn command_exists(name: &str, kind: &CompilerKind) -> bool {
     }
 }
 
+fn format_msvc_batch_script(vcvars: &str, abs_obj: &Path, abs_out_bin: &Path, abs_c_src: &Path) -> String {
+    format!(
+        "@echo off\r\ncall \"{vcvars}\" >nul\r\nif errorlevel 1 exit /b %errorlevel%\r\ncl /nologo /std:c11 /O2 \"/Fo{}\" \"/Fe{}\" \"{}\"\r\n",
+        abs_obj.display(),
+        abs_out_bin.display(),
+        abs_c_src.display()
+    )
+}
+
 fn compile_c_with_probe(probe: &CompilerProbe, c_src: &Path, out_bin: &Path) -> Result<(), String> {
-    let obj_path = out_bin.with_extension("obj");
+    let abs_c_src = to_abs_path(c_src);
+    let abs_out_bin = to_abs_path(out_bin);
+    let abs_obj = abs_out_bin.with_extension("obj");
+    let mut temp_bat: Option<PathBuf> = None;
+
     let mut cmd = match probe.kind {
         CompilerKind::GccLike => {
             let mut c = Command::new(&probe.path);
@@ -463,20 +502,20 @@ fn compile_c_with_probe(probe: &CompilerProbe, c_src: &Path, out_bin: &Path) -> 
                 "-Wno-unused-variable",
                 "-o",
             ])
-            .arg(out_bin)
-            .arg(c_src);
+            .arg(&abs_out_bin)
+            .arg(&abs_c_src);
             c
         }
         CompilerKind::ZigCc => {
             let mut c = Command::new(&probe.path);
             c.args(["cc", "-std=c11", "-O2", "-Wno-unused-label", "-Wno-unused-variable", "-o"])
-                .arg(out_bin)
-                .arg(c_src);
+                .arg(&abs_out_bin)
+                .arg(&abs_c_src);
             c
         }
         CompilerKind::Tcc => {
             let mut c = Command::new(&probe.path);
-            c.args(["-std=c11", "-O2", "-o"]).arg(out_bin).arg(c_src);
+            c.args(["-std=c11", "-O2", "-o"]).arg(&abs_out_bin).arg(&abs_c_src);
             c
         }
         CompilerKind::MsvcDirect => {
@@ -484,21 +523,19 @@ fn compile_c_with_probe(probe: &CompilerProbe, c_src: &Path, out_bin: &Path) -> 
             c.arg("/nologo")
                 .arg("/std:c11")
                 .arg("/O2")
-                .arg(format!("/Fo:{}", obj_path.display()))
-                .arg(format!("/Fe:{}", out_bin.display()))
-                .arg(c_src);
+                .arg(format!("/Fo{}", abs_obj.display()))
+                .arg(format!("/Fe{}", abs_out_bin.display()))
+                .arg(&abs_c_src);
             c
         }
         CompilerKind::MsvcViaVcvars => {
-            let inner = format!(
-                "\"{}\" >NUL && cl /nologo /std:c11 /O2 /Fo:\"{}\" /Fe:\"{}\" \"{}\"",
-                probe.path,
-                obj_path.display(),
-                out_bin.display(),
-                c_src.display()
-            );
+            let bat_path = abs_out_bin.with_extension("ur_msvc_build.cmd");
+            let script = format_msvc_batch_script(&probe.path, &abs_obj, &abs_out_bin, &abs_c_src);
+            fs::write(&bat_path, &script)
+                .map_err(|e| format!("failed to write temporary MSVC script '{}': {e}", bat_path.display()))?;
+            temp_bat = Some(bat_path.clone());
             let mut c = Command::new("cmd");
-            c.arg("/C").arg(inner);
+            c.args(["/D", "/C"]).arg(&bat_path);
             c
         }
     };
@@ -506,7 +543,10 @@ fn compile_c_with_probe(probe: &CompilerProbe, c_src: &Path, out_bin: &Path) -> 
     let out = cmd
         .output()
         .map_err(|e| format!("failed to invoke compiler '{}': {e}", probe.path))?;
-    let _ = fs::remove_file(&obj_path);
+    let _ = fs::remove_file(&abs_obj);
+    if let Some(bat) = temp_bat {
+        let _ = fs::remove_file(&bat);
+    }
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -624,3 +664,26 @@ pub fn verify_aot_against_interpreter(
         mismatches,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn msvc_batch_script_uses_call_and_no_escaped_quotes() {
+        let bat = format_msvc_batch_script(
+            r"D:\VS\BuildTools\VC\Auxiliary\Build\vcvars64.bat",
+            Path::new(r"C:\Users\me\moj aot\demo_homebrew_aot.obj"),
+            Path::new(r"C:\Users\me\moj aot\demo_homebrew_aot.exe"),
+            Path::new(r"C:\Users\me\moj aot\recomp.c"),
+        );
+        assert!(bat.contains("@echo off\r\n"));
+        assert!(bat.contains("call \"D:\\VS\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat\" >nul\r\n"));
+        assert!(bat.contains("if errorlevel 1 exit /b %errorlevel%\r\n"));
+        assert!(bat.contains(
+            "cl /nologo /std:c11 /O2 \"/FoC:\\Users\\me\\moj aot\\demo_homebrew_aot.obj\" \"/FeC:\\Users\\me\\moj aot\\demo_homebrew_aot.exe\" \"C:\\Users\\me\\moj aot\\recomp.c\"\r\n"
+        ));
+        assert!(!bat.contains("\\\""));
+    }
+}
+

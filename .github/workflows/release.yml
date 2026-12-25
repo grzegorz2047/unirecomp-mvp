@@ -65,6 +65,10 @@ jobs:
           # Verify zero-compiler native JIT standalone packaging in temp dir (keep release archive lean)
           "./${BUNDLE}/${BIN}" recompile "${BUNDLE}/fixtures/demo_mode3.gba" --out-dir "${RUNNER_TEMP}/jit_check_mode3" --backend jit --build --verify
           "./${BUNDLE}/${BIN}" recompile "${BUNDLE}/fixtures/demo_homebrew.pkg" --out-dir "${RUNNER_TEMP}/jit_check_pkg" --backend jit --build --verify
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            "./${BUNDLE}/${BIN}" recompile "${BUNDLE}/fixtures/demo_mode3.gba" --out-dir "${RUNNER_TEMP}/msvc_mode3" --backend c11 --cc msvc --build --verify
+            "./${BUNDLE}/${BIN}" recompile "${BUNDLE}/fixtures/demo_homebrew.pkg" --out-dir "${RUNNER_TEMP}/msvc_pkg" --backend c11 --cc msvc --build --verify
+          fi
 
           if [ "${EXT}" = "tar.gz" ]; then
             tar -czf "out/${BUNDLE}.tar.gz" "${BUNDLE}"

@@ -50,6 +50,10 @@ jobs:
           "./dist/${{ matrix.bin }}" recompile dist/fixtures/demo_folder --out-dir dist/aot_samples/demo_folder --backend c11 --build --verify
           "./dist/${{ matrix.bin }}" recompile dist/fixtures/demo_mode3.gba --out-dir dist/jit_samples/demo_mode3 --backend jit --build --verify
           "./dist/${{ matrix.bin }}" recompile dist/fixtures/demo_homebrew.pkg --out-dir dist/jit_samples/demo_homebrew --backend jit --build --verify
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            "./dist/${{ matrix.bin }}" recompile dist/fixtures/demo_mode3.gba --out-dir "${RUNNER_TEMP}/msvc_mode3" --backend c11 --cc msvc --build --verify
+            "./dist/${{ matrix.bin }}" recompile dist/fixtures/demo_homebrew.pkg --out-dir "${RUNNER_TEMP}/msvc_pkg" --backend c11 --cc msvc --build --verify
+          fi
           cat dist/selftest_report.json
 
       - name: Upload PC binary artifact
